@@ -13,12 +13,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <map>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -70,9 +71,14 @@ struct RichSegment {
     std::optional<ParsedImage> image{};
 };
 
-struct ParsedTextCacheKey {
-    std::string text;
-    std::wstring imageRoot;
+struct ParsedLine {
+    int sourceLine = 0;
+    std::vector<RichSegment> segments;
+    bool hasImage = false;
+    bool hasPositionedImage = false;
+};
+
+struct LayoutCacheKey {
     bool wrapText = true;
     int fontDirectiveScale = 100;
     int wrapWidth = 0;
@@ -82,10 +88,8 @@ struct ParsedTextCacheKey {
     int itemSpacingY = 0;
 };
 
-bool operator==(const ParsedTextCacheKey& left, const ParsedTextCacheKey& right) {
-    return left.text == right.text
-        && left.imageRoot == right.imageRoot
-        && left.wrapText == right.wrapText
+bool operator==(const LayoutCacheKey& left, const LayoutCacheKey& right) {
+    return left.wrapText == right.wrapText
         && left.fontDirectiveScale == right.fontDirectiveScale
         && left.wrapWidth == right.wrapWidth
         && left.uiScale == right.uiScale
@@ -116,6 +120,7 @@ struct InlineStyle {
 
 struct TextureCacheEntry {
     IDirect3DTexture9* texture = nullptr;
+    int submittedFrame = -1;
     UINT width = 0;
     UINT height = 0;
     bool failed = false;
@@ -134,6 +139,7 @@ struct TextureFileStamp {
 
 constexpr std::uint64_t kTextureProbeIntervalMs = 1000;
 constexpr std::size_t kMaxCachedTextures = 256;
+constexpr int kMaxExtraBreaks = 100;
 
 std::optional<TextureFileStamp> ReadTextureFileStamp(const fs::path& path, std::error_code& error) {
     error.clear();
@@ -229,6 +235,10 @@ float InlineSegmentSpacing() {
     return ImGui::GetStyle().ItemSpacing.x;
 }
 
+float ClampWrapIndent(float indent, float availableWidth) {
+    return std::clamp(indent, 0.0f, std::max(0.0f, availableWidth - 1.0f));
+}
+
 std::optional<ImVec4> ParseColorHex(std::string_view value) {
     if (value.size() != 6) {
         return std::nullopt;
@@ -263,7 +273,19 @@ bool HasDirectiveBoundary(std::string_view text, std::size_t consumed) {
         return true;
     }
     const char ch = text[consumed];
-    return std::isspace(static_cast<unsigned char>(ch)) != 0 || ch == '#';
+    return std::isspace(static_cast<unsigned char>(ch)) != 0 || ch == '#' || ch == '{';
+}
+
+bool StartsWithDirective(std::string_view text, std::string_view prefix) {
+    if (text.size() < prefix.size() || text.front() != '#') {
+        return false;
+    }
+    for (std::size_t i = 1; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(text[i])) != prefix[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void TrimTrailingAsciiWhitespace(std::string& value) {
@@ -279,25 +301,21 @@ void SkipLeadingAsciiWhitespace(std::string_view& text) {
 }
 
 bool ReadDirectiveInt(
-    std::string_view lowered,
+    std::string_view text,
     std::size_t prefixLen,
     bool allowNegative,
     std::size_t& consumed,
     int& value) {
-    std::string digits;
-    std::size_t pos = prefixLen;
-    if (allowNegative && pos < lowered.size() && lowered[pos] == '-') {
-        digits.push_back('-');
-        ++pos;
-    }
-    while (pos < lowered.size() && std::isdigit(static_cast<unsigned char>(lowered[pos])) != 0) {
-        digits.push_back(lowered[pos++]);
-    }
-    if (digits.empty() || digits == "-") {
+    const char* begin = text.data() + prefixLen;
+    const char* end = text.data() + text.size();
+    if (begin == end || (!allowNegative && *begin == '-')) {
         return false;
     }
-    consumed = pos;
-    value = std::atoi(digits.c_str());
+    const auto result = std::from_chars(begin, end, value);
+    if (result.ec != std::errc{}) {
+        return false;
+    }
+    consumed = static_cast<std::size_t>(result.ptr - text.data());
     return true;
 }
 
@@ -332,10 +350,12 @@ std::vector<std::string> SplitDirectiveArgs(std::string_view raw) {
     std::string current;
     int depth = 0;
     char quote = '\0';
+    bool atArgumentStart = true;
     for (char ch : raw) {
-        if ((ch == '\'' || ch == '"') && quote == '\0') {
+        if (atArgumentStart && (ch == '\'' || ch == '"')) {
             quote = ch;
             current.push_back(ch);
+            atArgumentStart = false;
             continue;
         }
         if (quote != '\0') {
@@ -348,19 +368,23 @@ std::vector<std::string> SplitDirectiveArgs(std::string_view raw) {
         if (ch == '(') {
             ++depth;
             current.push_back(ch);
+            atArgumentStart = false;
             continue;
         }
         if (ch == ')') {
             depth = std::max(0, depth - 1);
             current.push_back(ch);
+            atArgumentStart = false;
             continue;
         }
         if (ch == ',' && depth == 0) {
             args.push_back(TrimAscii(current));
             current.clear();
+            atArgumentStart = true;
             continue;
         }
         current.push_back(ch);
+        atArgumentStart = atArgumentStart && std::isspace(static_cast<unsigned char>(ch)) != 0;
     }
     args.push_back(TrimAscii(current));
     return args;
@@ -405,19 +429,30 @@ std::optional<ParsedImage> ParseImageArgs(std::string_view args) {
 }
 
 std::optional<ParsedImage> ParseImagePrefix(std::string_view text, std::size_t& consumed) {
-    const std::string lowered = LowerUtf8(text);
-    if (lowered.rfind("#img(", 0) != 0) {
+    if (!StartsWithDirective(text, "#img(")) {
         return std::nullopt;
     }
     int depth = 0;
+    char quote = '\0';
+    std::string_view source = text.substr(5);
+    SkipLeadingAsciiWhitespace(source);
+    const char* sourceBegin = source.data();
     for (std::size_t i = 4; i < text.size(); ++i) {
         const char ch = text[i];
-        if (ch == '(') {
+        if (quote != '\0') {
+            if (ch == quote) {
+                quote = '\0';
+            }
+        } else if (text.data() + i == sourceBegin && (ch == '\'' || ch == '"')) {
+            quote = ch;
+        } else if (ch == '(') {
             ++depth;
         } else if (ch == ')') {
             --depth;
             if (depth == 0) {
-                if (!HasDirectiveBoundary(text, i + 1)) {
+                std::string_view suffix = text.substr(i + 1);
+                SkipLeadingAsciiWhitespace(suffix);
+                if (!suffix.empty()) {
                     return std::nullopt;
                 }
                 consumed = i + 1;
@@ -436,14 +471,16 @@ std::string ResolveMarkupIconGlyph(std::string_view name) {
 }
 
 std::optional<std::string> ParseIconFunction(std::string_view text, std::size_t& consumed) {
-    const std::string lowered = LowerUtf8(text);
-    if (lowered.rfind("#icon(", 0) != 0) {
+    if (!StartsWithDirective(text, "#icon(")) {
         return std::nullopt;
     }
 
     int depth = 0;
     for (std::size_t i = 6; i < text.size(); ++i) {
         const char ch = text[i];
+        if (ch == '#') {
+            return std::nullopt;
+        }
         if (ch == '(') {
             ++depth;
         } else if (ch == ')') {
@@ -468,24 +505,23 @@ std::optional<ImVec4> ParseInlineColorMarker(std::string_view text) {
 }
 
 bool IsSupportedFontSize(int size) {
-    return size == 12 || size == 14 || size == 16 || size == 18 || size == 30;
+    return size >= 12 && size <= 30;
 }
 
 bool TryConsumeCompactIcon(std::string_view text, std::size_t& consumed, std::string& glyph) {
-    const std::string lowered = LowerUtf8(text);
-    if (lowered.rfind("#icon", 0) != 0) {
+    if (!StartsWithDirective(text, "#icon")) {
         return false;
     }
     std::size_t pos = 5;
-    while (pos < lowered.size()
-        && (std::isalnum(static_cast<unsigned char>(lowered[pos])) != 0 || lowered[pos] == '_' || lowered[pos] == '-' || lowered[pos] == ':')) {
+    while (pos < text.size()
+        && (std::isalnum(static_cast<unsigned char>(text[pos])) != 0 || text[pos] == '_' || text[pos] == '-' || text[pos] == ':')) {
         ++pos;
     }
     if (pos <= 5 || !HasDirectiveBoundary(text, pos)) {
         return false;
     }
     consumed = pos;
-    glyph = ResolveMarkupIconGlyph(lowered.substr(5, pos - 5));
+    glyph = ResolveMarkupIconGlyph(text.substr(5, pos - 5));
     return true;
 }
 
@@ -503,6 +539,9 @@ bool TryConsumeInlineDirective(
         consumed = 8;
         return true;
     }
+    if (text.empty() || text.front() != '#') {
+        return false;
+    }
 
     if (std::optional<std::string> icon = ParseIconFunction(text, consumed)) {
         iconGlyph = std::move(*icon);
@@ -512,10 +551,9 @@ bool TryConsumeInlineDirective(
         return true;
     }
 
-    const std::string lowered = LowerUtf8(text);
     int value = 0;
-    if (lowered.rfind("#font", 0) == 0) {
-        if (ReadDirectiveInt(lowered, 5, false, consumed, value)
+    if (StartsWithDirective(text, "#font")) {
+        if (ReadDirectiveInt(text, 5, false, consumed, value)
             && IsSupportedFontSize(value)
             && HasDirectiveBoundary(text, consumed)) {
             style.fontSize = value;
@@ -526,25 +564,25 @@ bool TryConsumeInlineDirective(
             consumed = 5;
             return true;
         }
-    } else if (lowered.rfind("#small", 0) == 0 && HasDirectiveBoundary(text, 6)) {
+    } else if (StartsWithDirective(text, "#small") && HasDirectiveBoundary(text, 6)) {
         style.fontSize = 12;
         consumed = 6;
         return true;
-    } else if (lowered.rfind("#big", 0) == 0 && HasDirectiveBoundary(text, 4)) {
+    } else if (StartsWithDirective(text, "#big") && HasDirectiveBoundary(text, 4)) {
         style.fontSize = 18;
         consumed = 4;
         return true;
-    } else if (lowered.rfind("#color", 0) == 0 && lowered.size() >= 12) {
-        if (const std::optional<ImVec4> color = ParseColorHex(std::string_view(lowered).substr(6, 6));
+    } else if (StartsWithDirective(text, "#color") && text.size() >= 12) {
+        if (const std::optional<ImVec4> color = ParseColorHex(text.substr(6, 6));
             color && HasDirectiveBoundary(text, 12)) {
             style.color = *color;
             style.hasColor = true;
             consumed = 12;
             return true;
         }
-    } else if (lowered.rfind("#bg", 0) == 0) {
-        if (lowered.size() >= 9) {
-            if (const std::optional<ImVec4> color = ParseColorHex(std::string_view(lowered).substr(3, 6));
+    } else if (StartsWithDirective(text, "#bg")) {
+        if (text.size() >= 9) {
+            if (const std::optional<ImVec4> color = ParseColorHex(text.substr(3, 6));
                 color && HasDirectiveBoundary(text, 9)) {
                 style.bgColor = *color;
                 style.hasBgColor = true;
@@ -558,8 +596,8 @@ bool TryConsumeInlineDirective(
             consumed = 3;
             return true;
         }
-    } else if (lowered.rfind("#alpha", 0) == 0) {
-        if (ReadDirectiveInt(lowered, 6, false, consumed, value) && HasDirectiveBoundary(text, consumed)) {
+    } else if (StartsWithDirective(text, "#alpha")) {
+        if (ReadDirectiveInt(text, 6, false, consumed, value) && HasDirectiveBoundary(text, consumed)) {
             style.alpha = std::clamp(value, 0, 100) / 100.0f;
             return true;
         }
@@ -568,23 +606,23 @@ bool TryConsumeInlineDirective(
             consumed = 6;
             return true;
         }
-    } else if (lowered.rfind("#reset", 0) == 0 && HasDirectiveBoundary(text, 6)) {
+    } else if (StartsWithDirective(text, "#reset") && HasDirectiveBoundary(text, 6)) {
         ResetInlineStyle(style);
         consumed = 6;
         return true;
-    } else if (lowered.rfind("#shadow", 0) == 0 && HasDirectiveBoundary(text, 7)) {
+    } else if (StartsWithDirective(text, "#shadow") && HasDirectiveBoundary(text, 7)) {
         style.shadow = true;
         consumed = 7;
         return true;
-    } else if (lowered.rfind("#outline", 0) == 0 && HasDirectiveBoundary(text, 8)) {
+    } else if (StartsWithDirective(text, "#outline") && HasDirectiveBoundary(text, 8)) {
         style.outline = true;
         consumed = 8;
         return true;
-    } else if (lowered.rfind("#underline", 0) == 0 && HasDirectiveBoundary(text, 10)) {
+    } else if (StartsWithDirective(text, "#underline") && HasDirectiveBoundary(text, 10)) {
         style.underline = true;
         consumed = 10;
         return true;
-    } else if (lowered.rfind("#strike", 0) == 0 && HasDirectiveBoundary(text, 7)) {
+    } else if (StartsWithDirective(text, "#strike") && HasDirectiveBoundary(text, 7)) {
         style.strike = true;
         consumed = 7;
         return true;
@@ -666,87 +704,88 @@ void AppendIconRun(
 
 bool TryConsumeLineDirective(std::string_view text, RichSegment& lineMeta, std::size_t& consumed) {
     consumed = 0;
-    const std::string lowered = LowerUtf8(text);
     int value = 0;
-    if (lowered.rfind("#sameline", 0) == 0 && HasDirectiveBoundary(text, 9)) {
+    if (StartsWithDirective(text, "#sameline") && HasDirectiveBoundary(text, 9)) {
         lineMeta.sameLine = true;
         consumed = 9;
         return true;
     }
-    if (lowered.rfind("#right", 0) == 0 && HasDirectiveBoundary(text, 6)) {
+    if (StartsWithDirective(text, "#right") && HasDirectiveBoundary(text, 6)) {
         lineMeta.align = RichSegment::Align::Right;
         consumed = 6;
         return true;
     }
-    if (lowered.rfind("#center", 0) == 0 && HasDirectiveBoundary(text, 7)) {
+    if (StartsWithDirective(text, "#center") && HasDirectiveBoundary(text, 7)) {
         lineMeta.align = RichSegment::Align::Center;
         consumed = 7;
         return true;
     }
-    if (lowered.rfind("#left", 0) == 0 && HasDirectiveBoundary(text, 5)) {
+    if (StartsWithDirective(text, "#left") && HasDirectiveBoundary(text, 5)) {
         lineMeta.align = RichSegment::Align::Left;
         consumed = 5;
         return true;
     }
-    if (lowered.rfind("#bullet", 0) == 0 && HasDirectiveBoundary(text, 7)) {
+    if (StartsWithDirective(text, "#bullet") && HasDirectiveBoundary(text, 7)) {
         lineMeta.bullet = true;
         consumed = 7;
         return true;
     }
-    if (lowered.rfind("#todo", 0) == 0 && HasDirectiveBoundary(text, 5)) {
+    if (StartsWithDirective(text, "#todo") && HasDirectiveBoundary(text, 5)) {
         lineMeta.linePrefix = "[ ] ";
         consumed = 5;
         return true;
     }
-    if (lowered.rfind("#done", 0) == 0 && HasDirectiveBoundary(text, 5)) {
+    if (StartsWithDirective(text, "#done") && HasDirectiveBoundary(text, 5)) {
         lineMeta.linePrefix = "[x] ";
         consumed = 5;
         return true;
     }
-    if (lowered.rfind("#quote", 0) == 0 && HasDirectiveBoundary(text, 6)) {
+    if (StartsWithDirective(text, "#quote") && HasDirectiveBoundary(text, 6)) {
         lineMeta.linePrefix = "> ";
         consumed = 6;
         return true;
     }
-    if (lowered.rfind("#upper", 0) == 0 && HasDirectiveBoundary(text, 6)) {
+    if (StartsWithDirective(text, "#upper") && HasDirectiveBoundary(text, 6)) {
         lineMeta.transform = RichSegment::Transform::Upper;
         consumed = 6;
         return true;
     }
-    if (lowered.rfind("#lower", 0) == 0 && HasDirectiveBoundary(text, 6)) {
+    if (StartsWithDirective(text, "#lower") && HasDirectiveBoundary(text, 6)) {
         lineMeta.transform = RichSegment::Transform::Lower;
         consumed = 6;
         return true;
     }
-    if (lowered.rfind("#indent", 0) == 0
-        && ReadDirectiveInt(lowered, 7, true, consumed, value)
+    if (StartsWithDirective(text, "#indent")
+        && ReadDirectiveInt(text, 7, true, consumed, value)
         && HasDirectiveBoundary(text, consumed)) {
         lineMeta.indent += ScaleUi(static_cast<float>(value));
         return true;
     }
-    if (lowered.rfind("#pad", 0) == 0
-        && ReadDirectiveInt(lowered, 4, true, consumed, value)
+    if (StartsWithDirective(text, "#pad")
+        && ReadDirectiveInt(text, 4, true, consumed, value)
         && HasDirectiveBoundary(text, consumed)) {
         lineMeta.indent += ScaleUi(static_cast<float>(value));
         return true;
     }
-    if (lowered.rfind("#tab", 0) == 0) {
-        if (!ReadDirectiveInt(lowered, 4, false, consumed, value)) {
+    if (StartsWithDirective(text, "#tab")) {
+        if (!ReadDirectiveInt(text, 4, false, consumed, value)) {
             consumed = 4;
             value = 1;
         }
         if (HasDirectiveBoundary(text, consumed)) {
-            lineMeta.indent += ScaleUi(static_cast<float>(std::max(1, value) * 32));
+            lineMeta.indent += ScaleUi(static_cast<float>(std::max(1, value)) * 32.0f);
             return true;
         }
     }
-    if (lowered.rfind("#br", 0) == 0) {
-        if (!ReadDirectiveInt(lowered, 3, false, consumed, value)) {
+    if (StartsWithDirective(text, "#br")) {
+        if (!ReadDirectiveInt(text, 3, false, consumed, value)) {
             consumed = 3;
             value = 1;
         }
         if (HasDirectiveBoundary(text, consumed)) {
-            lineMeta.extraBreaks += std::max(1, value);
+            lineMeta.extraBreaks = std::min(
+                kMaxExtraBreaks,
+                lineMeta.extraBreaks + std::clamp(value, 1, kMaxExtraBreaks));
             return true;
         }
     }
@@ -760,27 +799,21 @@ bool TryConsumeBlockDirective(std::string_view text, RichSegment& block, std::si
         return true;
     }
 
-    const std::string lowered = LowerUtf8(text);
-    if (lowered.rfind("#hr", 0) != 0) {
+    if (!StartsWithDirective(text, "#hr")) {
         return false;
     }
 
-    std::size_t pos = 3;
-    while (pos < lowered.size() && std::isxdigit(static_cast<unsigned char>(lowered[pos])) != 0) {
-        ++pos;
-    }
-    if (!HasDirectiveBoundary(text, pos)) {
+    const std::optional<ImVec4> color = ParseColorHex(text.substr(3, 6));
+    const std::size_t end = color ? 9 : 3;
+    std::string_view suffix = text.substr(end);
+    SkipLeadingAsciiWhitespace(suffix);
+    if (!suffix.empty()) {
         return false;
     }
-
     block.isHr = true;
-    if (pos == 9) {
-        if (const std::optional<ImVec4> color = ParseColorHex(std::string_view(lowered).substr(3, 6))) {
-            block.hrColor = *color;
-            block.hasHrColor = true;
-        }
-    }
-    consumed = pos;
+    block.hasHrColor = color.has_value();
+    block.hrColor = color.value_or(ImVec4{});
+    consumed = end;
     return true;
 }
 
@@ -797,14 +830,12 @@ std::size_t FindNextInlineToken(std::string_view text, std::size_t startPos) {
 }
 
 std::vector<RichSegment> ParseRichLine(std::string_view rawLine) {
-    std::string original(rawLine);
-    std::size_t nonSpace = 0;
-    while (nonSpace < original.size() && std::isspace(static_cast<unsigned char>(original[nonSpace])) != 0) {
-        ++nonSpace;
+    if (rawLine.ends_with('\r')) {
+        rawLine.remove_suffix(1);
     }
-
-    const std::string leading = original.substr(0, nonSpace);
-    std::string_view rest(original.data() + nonSpace, original.size() - nonSpace);
+    std::string_view rest = rawLine;
+    SkipLeadingAsciiWhitespace(rest);
+    const std::string_view leading = rawLine.substr(0, rawLine.size() - rest.size());
     RichSegment lineMeta;
     InlineStyle style;
     std::vector<RichSegment> runs;
@@ -851,7 +882,7 @@ std::vector<RichSegment> ParseRichLine(std::string_view rawLine) {
         const std::size_t literalLen = FindNextInlineToken(rest, 1);
         std::string literal(rest.substr(0, literalLen));
         if (!usedDirectiveBeforeText && runs.empty()) {
-            literal = leading + literal;
+            literal.insert(0, leading);
         }
         AppendTextRun(runs, lineMeta, style, std::move(literal));
         rest.remove_prefix(literalLen);
@@ -859,28 +890,31 @@ std::vector<RichSegment> ParseRichLine(std::string_view rawLine) {
 
     if (runs.empty()) {
         RichSegment empty = MakeInlineRun(lineMeta, style, true);
+        if (empty.extraBreaks > 0) {
+            --empty.extraBreaks;
+        }
         runs.push_back(std::move(empty));
     }
     return runs;
 }
 
-std::vector<std::vector<RichSegment>> ParseRichText(std::string_view text) {
-    std::vector<std::vector<RichSegment>> result;
-    std::stringstream stream{ std::string(text) };
-    std::string line;
-    while (std::getline(stream, line)) {
-        std::vector<RichSegment> segments = ParseRichLine(line);
-        const bool sameLine = !segments.empty() && segments.front().sameLine;
-        if (sameLine && !result.empty()) {
-            for (RichSegment& item : segments) {
-                result.back().push_back(std::move(item));
-            }
+std::vector<ParsedLine> ParseRichText(std::string_view text) {
+    std::vector<ParsedLine> result;
+    for (int sourceLine = 0;; ++sourceLine) {
+        const std::size_t end = text.find('\n');
+        std::vector<RichSegment> segments = ParseRichLine(text.substr(0, end));
+        if (segments.front().sameLine && !result.empty()
+            && !segments.front().isHr && !result.back().segments.front().isHr) {
+            auto& previous = result.back().segments;
+            previous.insert(previous.end(), std::make_move_iterator(segments.begin()),
+                std::make_move_iterator(segments.end()));
         } else {
-            result.push_back(std::move(segments));
+            result.push_back({ sourceLine, std::move(segments) });
         }
-    }
-    if (text.empty() || (!text.empty() && text.back() == '\n')) {
-        result.push_back({ RichSegment{} });
+        if (end == std::string_view::npos) {
+            break;
+        }
+        text.remove_prefix(end + 1);
     }
     return result;
 }
@@ -890,9 +924,6 @@ std::string SegmentPlainText(const RichSegment& segment) {
         return {};
     }
     std::string text = segment.isIcon ? segment.icon : segment.text;
-    if (!segment.icon.empty()) {
-        text = segment.icon + (text.empty() || segment.isIcon ? "" : " " + text);
-    }
     if (segment.bullet) {
         text = "- " + text;
     }
@@ -902,30 +933,70 @@ std::string SegmentPlainText(const RichSegment& segment) {
     return text;
 }
 
+std::string LinePlainText(const std::vector<RichSegment>& segments) {
+    std::string result;
+    for (const RichSegment& segment : segments) {
+        std::string plain = SegmentPlainText(segment);
+        if (plain.empty()) {
+            continue;
+        }
+        if (!segment.inlineContinuation && !result.empty()
+            && std::isspace(static_cast<unsigned char>(result.back())) == 0
+            && std::isspace(static_cast<unsigned char>(plain.front())) == 0) {
+            result.push_back(' ');
+        }
+        result += plain;
+    }
+    return result;
+}
+
 } // namespace
 
 struct MarkupRenderer::Impl {
     std::map<std::wstring, TextureCacheEntry> textureCache;
-    std::optional<ParsedTextCacheKey> parsedTextCacheKey;
-    std::vector<std::vector<RichSegment>> parsedTextCache;
+    std::vector<IDirect3DTexture9*> retiredTextures;
+    int retiredFrame = -1;
+    std::optional<LayoutCacheKey> layoutCacheKey;
+    std::string parsedTextSource;
+    std::vector<ParsedLine> parsedTextCache;
     std::vector<float> parsedLineAdvance;
-    std::vector<bool> parsedLineHasImage;
+    fs::path measuredImageRoot;
     MarkupRenderer::DrawStats lastDrawStats{};
 
-    static void ReleaseTexture(TextureCacheEntry& entry) {
-        if (entry.texture) {
-            entry.texture->Release();
-            entry.texture = nullptr;
+    ~Impl() {
+        ReleaseDeviceResources();
+    }
+
+    void ReleaseRetiredTextures() {
+        for (IDirect3DTexture9* texture : retiredTextures) {
+            texture->Release();
         }
+        retiredTextures.clear();
+    }
+
+    void RetireTexture(TextureCacheEntry& entry) {
+        if (entry.texture && entry.submittedFrame == retiredFrame) {
+            // The DX9 backend consumes the draw list after all windows are built.
+            retiredTextures.push_back(entry.texture);
+        } else if (entry.texture) {
+            entry.texture->Release();
+        }
+        entry.texture = nullptr;
+        entry.submittedFrame = -1;
         entry.width = 0;
         entry.height = 0;
     }
 
     void ReleaseDeviceResources() {
         for (auto& [_, entry] : textureCache) {
-            ReleaseTexture(entry);
+            if (entry.texture) {
+                entry.texture->Release();
+            }
         }
         textureCache.clear();
+        ReleaseRetiredTextures();
+        retiredFrame = -1;
+        measuredImageRoot.clear();
     }
 
     fs::path ResolveImagePath(const ParsedImage& image, const fs::path& imageRoot) const {
@@ -949,7 +1020,7 @@ struct MarkupRenderer::Impl {
         if (oldest == textureCache.end()) {
             return;
         }
-        ReleaseTexture(oldest->second);
+        RetireTexture(oldest->second);
         textureCache.erase(oldest);
     }
 
@@ -981,11 +1052,18 @@ struct MarkupRenderer::Impl {
         if (!device || path.empty()) {
             return nullptr;
         }
-        const std::wstring key = path.wstring();
-        if (textureCache.find(key) == textureCache.end()) {
-            PruneTextureCacheForInsert();
+        const int frame = ImGui::GetFrameCount();
+        if (retiredFrame != frame) {
+            ReleaseRetiredTextures();
+            retiredFrame = frame;
         }
-        auto [it, inserted] = textureCache.try_emplace(key);
+        const std::wstring key = path.wstring();
+        auto it = textureCache.find(key);
+        const bool inserted = it == textureCache.end();
+        if (inserted) {
+            PruneTextureCacheForInsert();
+            it = textureCache.try_emplace(key).first;
+        }
         TextureCacheEntry& entry = it->second;
         const std::uint64_t now = GetTickCount64();
         entry.lastUsedAtMs = now;
@@ -998,7 +1076,7 @@ struct MarkupRenderer::Impl {
         const std::optional<TextureFileStamp> stamp = ReadTextureFileStamp(path, stampError);
         if (!stamp) {
             const bool stateChanged = entry.texture || !entry.failed;
-            ReleaseTexture(entry);
+            RetireTexture(entry);
             entry.failed = true;
             entry.fileStampKnown = false;
             if (stateChanged || !entry.failureLogged) {
@@ -1038,7 +1116,7 @@ struct MarkupRenderer::Impl {
 
         const bool recovered = entry.failed;
         const bool reloaded = entry.texture != nullptr;
-        ReleaseTexture(entry);
+        RetireTexture(entry);
         entry.texture = texture;
         entry.width = info.Width;
         entry.height = info.Height;
@@ -1074,19 +1152,17 @@ struct MarkupRenderer::Impl {
             return false;
         }
 
+        texture->submittedFrame = ImGui::GetFrameCount();
         out.textureId = reinterpret_cast<ImTextureID>(texture->texture);
         out.width = texture->width;
         out.height = texture->height;
         return true;
     }
 
-    const std::vector<std::vector<RichSegment>>& ParsedLines(
+    const std::vector<ParsedLine>& ParsedLines(
         std::string_view text,
-        const fs::path& imageRoot,
         const MarkupRenderer::DrawOptions& options) {
-        ParsedTextCacheKey key{};
-        key.text = std::string(text);
-        key.imageRoot = imageRoot.wstring();
+        LayoutCacheKey key{};
         key.wrapText = options.wrapText;
         key.fontDirectiveScale = QuantizeLayoutFloat(FontDirectiveScale(options));
         key.wrapWidth = options.wrapText ? QuantizeLayoutFloat(ImGui::GetContentRegionAvail().x) : 0;
@@ -1095,25 +1171,32 @@ struct MarkupRenderer::Impl {
         key.baseFontSize = QuantizeLayoutFloat(ImGui::GetFontSize());
         key.itemSpacingY = QuantizeLayoutFloat(ImGui::GetStyle().ItemSpacing.y);
 
-        if (!parsedTextCacheKey || !(*parsedTextCacheKey == key)) {
+        const bool parseNeeded = !layoutCacheKey || layoutCacheKey->uiScale != key.uiScale
+            || parsedTextSource != text;
+        if (parseNeeded) {
             parsedTextCache = ParseRichText(text);
-            parsedLineAdvance.assign(parsedTextCache.size(), 0.0f);
-            parsedLineHasImage.clear();
-            parsedLineHasImage.reserve(parsedTextCache.size());
-            for (std::size_t lineIndex = 0; lineIndex < parsedTextCache.size(); ++lineIndex) {
-                std::vector<RichSegment>& line = parsedTextCache[lineIndex];
-                bool hasImage = false;
-                for (RichSegment& segment : line) {
+            parsedTextSource.assign(text);
+            for (ParsedLine& line : parsedTextCache) {
+                for (RichSegment& segment : line.segments) {
                     segment.displayText = SegmentPlainText(segment);
-                    hasImage = hasImage || segment.image.has_value();
+                    if (segment.image) {
+                        line.hasImage = true;
+                        line.hasPositionedImage = line.hasPositionedImage || segment.image->hasPosition;
+                    }
                 }
-                parsedLineHasImage.push_back(hasImage);
+            }
+        }
 
-                if (line.size() != 1 || hasImage || line.front().isHr
-                    || line.front().align != RichSegment::Align::Left) {
+        if (parseNeeded || !(*layoutCacheKey == key)) {
+            parsedLineAdvance.assign(parsedTextCache.size(), 0.0f);
+            for (std::size_t lineIndex = 0; lineIndex < parsedTextCache.size(); ++lineIndex) {
+                const auto& segments = parsedTextCache[lineIndex].segments;
+                const RichSegment& segment = segments.front();
+                if (segments.size() != 1 || parsedTextCache[lineIndex].hasImage || segment.isHr
+                    || segment.align != RichSegment::Align::Left
+                    || segment.underline || segment.strike || segment.hasBgColor) {
                     continue;
                 }
-                const RichSegment& segment = line.front();
                 const ui_fonts::ScopedFontSize fontScope(
                     segment.fontSize > 0
                         ? static_cast<float>(segment.fontSize) * FontDirectiveScale(options)
@@ -1133,7 +1216,7 @@ struct MarkupRenderer::Impl {
                     + ImGui::GetStyle().ItemSpacing.y
                     + static_cast<float>(segment.extraBreaks) * ImGui::GetTextLineHeightWithSpacing();
             }
-            parsedTextCacheKey = std::move(key);
+            layoutCacheKey = key;
         }
         return parsedTextCache;
     }
@@ -1226,17 +1309,23 @@ struct MarkupRenderer::Impl {
             const ImVec2 pos(
                 contentOrigin.x + ScaleUi(static_cast<float>(image.posX)),
                 contentOrigin.y + ScaleUi(static_cast<float>(image.posY)));
-            ImGui::GetWindowDrawList()->AddImage(
-                reinterpret_cast<ImTextureID>(texture->texture),
-                pos,
-                ImVec2(pos.x + size.x, pos.y + size.y));
+            const ImVec2 end(pos.x + size.x, pos.y + size.y);
+            if (ImGui::IsRectVisible(pos, end)) {
+                texture->submittedFrame = ImGui::GetFrameCount();
+                ImGui::GetWindowDrawList()->AddImage(reinterpret_cast<ImTextureID>(texture->texture), pos, end);
+            }
             const ImVec2 extent(
                 std::max(ScaleUi(1.0f), ScaleUi(static_cast<float>(image.posX)) + size.x),
                 std::max(ScaleUi(1.0f), ScaleUi(static_cast<float>(image.posY)) + size.y));
             ImGui::Dummy(extent);
             return extent;
         }
+        const ImDrawList* drawList = ImGui::GetWindowDrawList();
+        const int verticesBefore = drawList->VtxBuffer.Size;
         ImGui::Image(reinterpret_cast<ImTextureID>(texture->texture), size);
+        if (drawList->VtxBuffer.Size != verticesBefore) {
+            texture->submittedFrame = ImGui::GetFrameCount();
+        }
         return size;
     }
 
@@ -1348,7 +1437,7 @@ struct MarkupRenderer::Impl {
         float lineStartY,
         float avail,
         float lineWidth) {
-        float wrapStartX = lineStartX + segments.front().indent;
+        float wrapStartX = lineStartX + ClampWrapIndent(segments.front().indent, avail);
         if (segments.front().align == RichSegment::Align::Center) {
             wrapStartX = lineStartX + std::max(0.0f, (avail - lineWidth) * 0.5f);
         } else if (segments.front().align == RichSegment::Align::Right) {
@@ -1393,7 +1482,7 @@ struct MarkupRenderer::Impl {
                 }
             }
             if (segmentIndex > 0) {
-                cursorX += segment.indent;
+                cursorX += ClampWrapIndent(segment.indent, wrapEndX - cursorX);
             }
 
             if (segment.image) {
@@ -1414,7 +1503,8 @@ struct MarkupRenderer::Impl {
             const char* textEnd = textCursor + text.size();
             while (textCursor < textEnd) {
                 const float availableWidth = std::max(1.0f, wrapEndX - cursorX);
-                const char* chunkEnd = textEnd;
+                const char* chunkEnd;
+                bool firstGlyphFits = true;
                 {
                     const ui_fonts::ScopedFontSize fontScope(
                         segment.fontSize > 0
@@ -1422,22 +1512,20 @@ struct MarkupRenderer::Impl {
                             : 0.0f);
                     ImFont* font = ImGui::GetFont();
                     const float fontSize = ImGui::GetFontSize();
-                    const float fullWidth = font->CalcTextSizeA(
-                        fontSize,
-                        FLT_MAX,
-                        0.0f,
-                        textCursor,
-                        textEnd).x;
-                    if (fullWidth > availableWidth) {
-                        chunkEnd = font->CalcWordWrapPosition(fontSize, textCursor, textEnd, availableWidth);
+                    chunkEnd = font->CalcWordWrapPosition(fontSize, textCursor, textEnd, availableWidth);
+                    if (visualLineHasContent) {
+                        const char* fittingEnd = textCursor;
+                        font->CalcTextSizeA(fontSize, availableWidth + 0.01f, 0.0f,
+                            textCursor, chunkEnd, &fittingEnd);
+                        firstGlyphFits = fittingEnd > textCursor;
                     }
                 }
 
+                if (!firstGlyphFits) {
+                    finishVisualLine();
+                    continue;
+                }
                 if (chunkEnd <= textCursor) {
-                    if (visualLineHasContent) {
-                        finishVisualLine();
-                        continue;
-                    }
                     unsigned int codepoint = 0;
                     const int bytes = ImTextCharFromUtf8(&codepoint, textCursor, textEnd);
                     chunkEnd = textCursor + std::max(1, bytes);
@@ -1511,7 +1599,7 @@ struct MarkupRenderer::Impl {
             segments.begin(),
             segments.end(),
             [](const RichSegment& segment) {
-                return segment.underline || segment.strike;
+                return segment.underline || segment.strike || segment.hasBgColor;
             });
         if (options.wrapText && (segments.size() > 1 || needsChunkedDecorations)) {
             DrawWrappedRichLine(
@@ -1542,10 +1630,13 @@ struct MarkupRenderer::Impl {
                         ImDrawFlags_StrokeLegacy);
                 }
                 ImGui::Dummy(ImVec2(avail, ImGui::GetTextLineHeightWithSpacing()));
-                return;
+                maxHeight = ImGui::GetItemRectSize().y;
+                hasDrawn = true;
+                break;
             }
 
-            float targetX = lineStartX + segment.indent;
+            const float indent = options.wrapText ? ClampWrapIndent(segment.indent, avail) : segment.indent;
+            float targetX = lineStartX + indent;
             if (segment.align == RichSegment::Align::Center) {
                 targetX = lineStartX + std::max(0.0f, (avail - lineWidth) * 0.5f);
             } else if (segment.align == RichSegment::Align::Right) {
@@ -1584,7 +1675,15 @@ struct MarkupRenderer::Impl {
         lastDrawStats = {};
         const ImVec2 contentOrigin = ImGui::GetCursorScreenPos();
         const float lineStartX = ImGui::GetCursorPosX();
-        const auto& lines = ParsedLines(text, imageRoot, options);
+        const auto& lines = ParsedLines(text, options);
+        if (measuredImageRoot != imageRoot) {
+            measuredImageRoot = imageRoot;
+            for (std::size_t index = 0; index < lines.size(); ++index) {
+                if (lines[index].hasImage) {
+                    parsedLineAdvance[index] = 0.0f;
+                }
+            }
+        }
         lastDrawStats.totalLines = static_cast<int>(lines.size());
 
         const ImVec2 clipMin = ImGui::GetWindowDrawList()->GetClipRectMin();
@@ -1606,7 +1705,7 @@ struct MarkupRenderer::Impl {
             float skippedAdvance = 0.0f;
             while (skipEnd < lines.size()
                 && parsedLineAdvance[skipEnd] > 0.0f
-                && !parsedLineHasImage[skipEnd]
+                && !lines[skipEnd].hasPositionedImage
                 && static_cast<int>(skipEnd) != options.scrollToLine
                 && outsideClip(firstScreenY + skippedAdvance, parsedLineAdvance[skipEnd])) {
                 skippedAdvance += parsedLineAdvance[skipEnd];
@@ -1621,9 +1720,9 @@ struct MarkupRenderer::Impl {
 
             const float lineStartY = ImGui::GetCursorPosY();
             const ImVec2 lineScreenMin = ImGui::GetCursorScreenPos();
-            DrawRichLine(lines[lineIndex], device, imageRoot, contentOrigin, options);
+            DrawRichLine(lines[lineIndex].segments, device, imageRoot, contentOrigin, options);
             const float lineAdvance = ImGui::GetCursorPosY() - lineStartY;
-            if (!parsedLineHasImage[lineIndex] && lineAdvance > 0.0f) {
+            if (lineAdvance > 0.0f) {
                 parsedLineAdvance[lineIndex] = lineAdvance;
             }
             if (static_cast<int>(lineIndex) == options.highlightLine) {
@@ -1688,43 +1787,33 @@ bool MarkupRenderer::ResolveImageTexture(
     return impl_->ResolveImageTexture(source, device, imageRoot, out);
 }
 
-bool MarkupRenderer::HasVisibleContent(std::string_view text) {
-    const auto lines = ParseRichText(text);
-    for (const std::vector<RichSegment>& line : lines) {
-        for (const RichSegment& segment : line) {
-            if (segment.image || segment.isHr || !TrimAscii(SegmentPlainText(segment)).empty()) {
-                return true;
-            }
-        }
+std::vector<MarkupRenderer::PlainLine> MarkupRenderer::PlainLines(std::string_view text) {
+    const auto parsed = ParseRichText(text);
+    std::vector<PlainLine> result;
+    result.reserve(parsed.size());
+    for (const ParsedLine& line : parsed) {
+        result.push_back({ line.sourceLine, LinePlainText(line.segments) });
     }
-    return false;
-}
-
-std::string MarkupRenderer::StripMarkupLine(std::string_view line) {
-    const std::vector<RichSegment> segments = ParseRichLine(line);
-    std::string output;
-    for (const RichSegment& segment : segments) {
-        output += SegmentPlainText(segment);
-    }
-    return output;
+    return result;
 }
 
 std::string MarkupRenderer::StripMarkup(std::string_view text) {
-    std::stringstream stream{ std::string(text) };
-    std::string line;
+    const auto lines = PlainLines(text);
     std::string out;
-    bool first = true;
-    while (std::getline(stream, line)) {
-        if (!first) {
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (i > 0) {
             out += "\n";
         }
-        first = false;
-        out += StripMarkupLine(line);
+        out += lines[i].text;
     }
     return out;
 }
 
 bool MarkupRenderer::IsSafeRelativeAssetPath(std::string_view path) {
+    if (path.find_first_of(":*?\"<>|") != std::string_view::npos
+        || path.find('\0') != std::string_view::npos) {
+        return false;
+    }
     const std::wstring wide = Utf8ToWide(path);
     if (wide.empty()) {
         return false;
@@ -1734,7 +1823,8 @@ bool MarkupRenderer::IsSafeRelativeAssetPath(std::string_view path) {
         return false;
     }
     for (const auto& part : relative) {
-        if (part == L"." || part == L"..") {
+        const std::wstring& component = part.native();
+        if (component.empty() || component.back() == L'.' || component.back() == L' ') {
             return false;
         }
     }

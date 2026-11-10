@@ -2,6 +2,76 @@
 
 #include <unordered_set>
 
+namespace {
+
+int FindExplorerItemIndex(
+    const std::vector<ExplorerItem>& items, ExplorerItemKind kind, std::string_view key) {
+    const auto found = std::find_if(items.begin(), items.end(), [&](const ExplorerItem& item) {
+        return item.kind == kind && item.key == key;
+    });
+    return found == items.end() ? -1 : static_cast<int>(std::distance(items.begin(), found));
+}
+
+int ExplorerInsertionSlot(int size, int oldIndex, int insertIndex) {
+    insertIndex = std::clamp(insertIndex, 0, size);
+    return insertIndex - (oldIndex >= 0 && oldIndex < insertIndex ? 1 : 0);
+}
+
+bool IsSameExplorerInsertion(int size, int oldIndex, int insertIndex) {
+    return oldIndex >= 0 && oldIndex == ExplorerInsertionSlot(size, oldIndex, insertIndex);
+}
+
+int FolderVectorIndexForOrder(const std::vector<ExplorerItem>& items, int index) {
+    const auto end = items.begin() + std::clamp(index, 0, static_cast<int>(items.size()));
+    return static_cast<int>(std::count_if(items.begin(), end, [](const ExplorerItem& item) {
+        return item.kind == ExplorerItemKind::Folder;
+    }));
+}
+
+void SyncFolderOrder(const std::vector<ExplorerItem>& items, std::vector<std::unique_ptr<FolderNode>>& children) {
+    if (children.size() < 2) {
+        return;
+    }
+
+    auto child = children.begin();
+    for (const ExplorerItem& item : items) {
+        if (item.kind == ExplorerItemKind::Folder) {
+            if (child == children.end() || !*child || (*child)->name != item.key) {
+                break;
+            }
+            ++child;
+        }
+    }
+    if (child == children.end()) {
+        return;
+    }
+
+    // Folder paths key children by name. Preserve the existing owner for ambiguous legacy paths.
+    std::unordered_map<std::string_view, std::size_t> positions;
+    positions.reserve(children.size());
+    for (std::size_t i = 0; i < children.size(); ++i) {
+        if (!children[i] || !positions.emplace(children[i]->name, i).second) {
+            return;
+        }
+    }
+
+    std::size_t slot = 0;
+    for (const ExplorerItem& item : items) {
+        if (item.kind != ExplorerItemKind::Folder) {
+            continue;
+        }
+        std::size_t& position = positions.at(item.key);
+        if (position != slot) {
+            positions.at(children[slot]->name) = position;
+            std::swap(children[slot], children[position]);
+            position = slot;
+        }
+        ++slot;
+    }
+}
+
+} // namespace
+
 std::string BinderModule::Impl::AllocateCategoryId() {
     std::string id;
     do {
@@ -599,23 +669,19 @@ FolderNode* BinderModule::Impl::FindFolderByNameInDirectory(
 }
 
 void BinderModule::Impl::OpenFolder(FolderNode* folder, const bool pushHistory) {
-    const std::vector<std::string> oldPath = CurrentFolderPath();
-    const std::vector<std::string> newPath = FolderPathForDirectory(folder);
-    if (oldPath == newPath) {
-        currentFolder = folder;
-        ClearExplorerSelection();
+    if (currentFolder == folder) {
         return;
     }
     CancelInlineFolderEdit();
     if (pushHistory) {
         auto& navigationBackStack = ActiveNavigationBackStack();
-        navigationBackStack.push_back(oldPath);
+        navigationBackStack.push_back(CurrentFolderPath());
         if (navigationBackStack.size() > 64) {
             navigationBackStack.erase(navigationBackStack.begin());
         }
     }
     currentFolder = folder;
-    ActiveCategory().lastOpenFolderPath = newPath;
+    ActiveCategory().lastOpenFolderPath = CurrentFolderPath();
     ClearExplorerSelection();
     if (saveLastOpenFolder) {
         SaveConfig();
@@ -666,7 +732,7 @@ void BinderModule::Impl::NormalizeExplorerOrders() {
     }
 
     const auto normalizeDirectory = [&](auto&& self, DirectoryBinds& dirs, std::vector<std::string>& path,
-                                        std::vector<ExplorerItem>& items, const auto& children) -> void {
+                                        std::vector<ExplorerItem>& items, auto& children) -> void {
         std::unordered_set<std::string_view> missingFolders;
         for (const auto& child : children) {
             if (child) {
@@ -699,6 +765,7 @@ void BinderModule::Impl::NormalizeExplorerOrders() {
             dirs.erase(directoryBinds);
         }
 
+        SyncFolderOrder(items, children);
         for (const auto& child : children) {
             if (child) {
                 path.push_back(child->name);
@@ -724,31 +791,21 @@ void BinderModule::Impl::NormalizeExplorerOrders() {
 }
 
 void BinderModule::Impl::RemoveBindFromExplorerOrders(const std::string& orderId) {
-    if (orderId.empty()) {
+    const int index = FindHotkeyIndexByOrderId(orderId);
+    if (index < 0) {
         return;
     }
 
-    const auto removeFrom = [&](std::vector<ExplorerItem>& items) {
-        items.erase(
-            std::remove_if(items.begin(), items.end(), [&](const ExplorerItem& item) {
-                return item.kind == ExplorerItemKind::Bind && item.key == orderId;
-            }),
-            items.end());
-    };
-
-    const auto recurse = [&](auto&& self, std::vector<std::unique_ptr<FolderNode>>& nodes) -> void {
-        for (auto& node : nodes) {
-            if (!node) {
-                continue;
-            }
-            removeFrom(node->items);
-            self(self, node->children);
-        }
-    };
-    for (BinderCategory& category : categories) {
-        removeFrom(category.rootItems);
-        recurse(recurse, category.folders);
+    const HotkeyEntry& hotkey = hotkeys[static_cast<std::size_t>(index)];
+    BinderCategory* category = FindCategoryById(hotkey.categoryId);
+    if (!category) {
+        return;
     }
+    FolderNode* folder = hotkey.folderPath.empty() ? nullptr : FindFolderByPath(category->folders, hotkey.folderPath);
+    auto& items = folder ? folder->items : category->rootItems;
+    std::erase_if(items, [&](const ExplorerItem& item) {
+        return item.kind == ExplorerItemKind::Bind && item.key == orderId;
+    });
 }
 
 void BinderModule::Impl::RemoveFolderFromParentOrder(FolderNode* folder) {
@@ -799,33 +856,38 @@ bool BinderModule::Impl::MoveBindToExplorerDirectory(
 
     HotkeyEntry& hotkey = hotkeys[static_cast<std::size_t>(hotkeyIndex)];
     const std::string& orderId = hotkey.orderId;
-    auto& targetItems = ItemsForFolder(targetFolder);
-    if (insertIndex) {
-        const auto existingIt = std::find_if(targetItems.begin(), targetItems.end(), [&](const ExplorerItem& item) {
-            return item.kind == ExplorerItemKind::Bind && item.key == orderId;
-        });
-        if (existingIt != targetItems.end()) {
-            const int oldIndex = static_cast<int>(std::distance(targetItems.begin(), existingIt));
-            if (oldIndex < *insertIndex) {
-                *insertIndex -= 1;
-            }
+    const auto& targetItems = ItemsForFolder(targetFolder);
+    const std::string& categoryId = ActiveCategory().id;
+    std::vector<std::string> targetPath = FolderPathForDirectory(targetFolder);
+    const bool followMove = !StartsWith(source, "explorer_");
+    const bool sameDirectory = hotkey.categoryId == categoryId && hotkey.folderPath == targetPath;
+    const int oldIndex = sameDirectory ? FindExplorerItemIndex(targetItems, ExplorerItemKind::Bind, orderId) : -1;
+    const int size = static_cast<int>(targetItems.size());
+    const int requestedIndex = insertIndex.value_or(size);
+    if (IsSameExplorerInsertion(size, oldIndex, requestedIndex) || (oldIndex >= 0 && !insertIndex && followMove)) {
+        if (followMove) {
+            OpenFolder(targetFolder, true);
+            SelectExplorerBind(hotkeyIndex, true);
         }
+        return true;
     }
 
     RemoveBindFromExplorerOrders(orderId);
-    hotkey.categoryId = ActiveCategory().id;
-    hotkey.folderPath = FolderPathForDirectory(targetFolder);
+    hotkey.categoryId = categoryId;
+    hotkey.folderPath = std::move(targetPath);
     InsertExplorerItem(
         targetFolder,
         ExplorerItem{ ExplorerItemKind::Bind, orderId },
-        insertIndex.value_or(static_cast<int>(targetItems.size())));
-    if (!StartsWith(source, "explorer_")) {
-        currentFolder = targetFolder;
+        ExplorerInsertionSlot(size, oldIndex, requestedIndex));
+    if (followMove) {
+        OpenFolder(targetFolder, true);
     }
     if (currentFolder == targetFolder) {
         SelectExplorerBind(hotkeyIndex, true);
-    } else {
+    } else if (targetFolder && targetFolder->parent == currentFolder) {
         SelectExplorerFolder(targetFolder, true);
+    } else {
+        ClearExplorerSelection();
     }
 
     debuglog::WriteInfo(
@@ -861,7 +923,6 @@ bool BinderModule::Impl::MoveBindToCategoryRoot(
     hotkey.categoryId = targetCategory->id;
     hotkey.folderPath.clear();
     targetCategory->rootItems.push_back(ExplorerItem{ ExplorerItemKind::Bind, orderId });
-    targetCategory->lastOpenFolderPath.clear();
     ClearExplorerSelection();
 
     debuglog::WriteInfo(
@@ -892,23 +953,16 @@ bool BinderModule::Impl::CanMoveFolderToExplorerDirectory(
         return false;
     }
 
-    const std::vector<ExplorerItem>& targetOrder = ItemsForFolder(targetFolder);
-    const auto folderVectorIndexForOrder = [&](int orderIndex) {
-        int folderIndex = 0;
-        for (int i = 0; i < std::min(orderIndex, static_cast<int>(targetOrder.size())); ++i) {
-            const ExplorerItem& item = targetOrder[static_cast<std::size_t>(i)];
-            if (item.kind == ExplorerItemKind::Folder) {
-                ++folderIndex;
-            }
-        }
-        return folderIndex;
-    };
-
-    FolderListPos dest{};
-    dest.list = targetFolder ? &targetFolder->children : &ActiveFolders();
-    dest.listParent = targetFolder;
-    dest.index = folderVectorIndexForOrder(insertIndex);
-    return IsValidFolderDropTarget(from, dest, noop);
+    FolderListPos dest{ targetFolder ? &targetFolder->children : &ActiveFolders(), 0, targetFolder };
+    if (!IsValidFolderDropTarget(from, dest, nullptr)) {
+        return false;
+    }
+    if (noop && moving->parent == targetFolder) {
+        const auto& items = ItemsForFolder(targetFolder);
+        const int oldIndex = FindExplorerItemIndex(items, ExplorerItemKind::Folder, moving->name);
+        *noop = IsSameExplorerInsertion(static_cast<int>(items.size()), oldIndex, insertIndex);
+    }
+    return true;
 }
 
 bool BinderModule::Impl::MoveFolderToExplorerDirectory(
@@ -926,22 +980,9 @@ bool BinderModule::Impl::MoveFolderToExplorerDirectory(
         return false;
     }
 
-    const std::vector<ExplorerItem>& targetOrder = ItemsForFolder(targetFolder);
-    const auto folderVectorIndexForOrder = [&](int orderIndex) {
-        int folderIndex = 0;
-        for (int i = 0; i < std::min(orderIndex, static_cast<int>(targetOrder.size())); ++i) {
-            const ExplorerItem& item = targetOrder[static_cast<std::size_t>(i)];
-            if (item.kind == ExplorerItemKind::Folder) {
-                ++folderIndex;
-            }
-        }
-        return folderIndex;
-    };
-
-    FolderListPos dest{};
-    dest.list = targetFolder ? &targetFolder->children : &ActiveFolders();
-    dest.listParent = targetFolder;
-    dest.index = folderVectorIndexForOrder(insertIndex);
+    const auto& targetOrder = ItemsForFolder(targetFolder);
+    FolderListPos dest{ targetFolder ? &targetFolder->children : &ActiveFolders(),
+        FolderVectorIndexForOrder(targetOrder, insertIndex), targetFolder };
 
     bool noop = false;
     if (!IsValidFolderDropTarget(from, dest, &noop)) {
@@ -961,48 +1002,48 @@ bool BinderModule::Impl::MoveFolderToExplorerDirectory(
     FolderNode* oldParent = moving->parent;
     const std::string folderName = moving->name;
     const auto& oldItems = ItemsForFolder(oldParent);
-    const auto oldItem = std::find_if(oldItems.begin(), oldItems.end(), [&](const ExplorerItem& item) {
-        return item.kind == ExplorerItemKind::Folder && item.key == folderName;
-    });
-    const int oldOrderIndex = static_cast<int>(std::distance(oldItems.begin(), oldItem));
-    if (oldParent == targetFolder && oldItem != oldItems.end()) {
-        if (oldOrderIndex < insertIndex) {
-            --insertIndex;
+    const int oldOrderIndex = FindExplorerItemIndex(oldItems, ExplorerItemKind::Folder, folderName);
+    const int size = static_cast<int>(targetOrder.size());
+    const int targetOldIndex = oldParent == targetFolder ? oldOrderIndex : -1;
+    const bool followMove = !StartsWith(source, "explorer_");
+    if (oldParent == targetFolder && (followMove || IsSameExplorerInsertion(size, targetOldIndex, insertIndex))) {
+        if (followMove) {
+            OpenFolder(targetFolder, true);
+            SelectExplorerFolder(moving, true);
         }
-        if (noop && oldOrderIndex == insertIndex) {
-            return true;
-        }
+        return true;
     }
+    insertIndex = ExplorerInsertionSlot(size, targetOldIndex, insertIndex);
 
     RemoveFolderFromParentOrder(moving);
     if (!noop) {
-        const std::vector<std::string> oldPath = BuildFolderPath(moving);
-        int targetIndex = dest.index;
-        if (from.list == dest.list && from.index < targetIndex) {
-            --targetIndex;
-        }
+        const bool reparented = oldParent != targetFolder;
+        const std::vector<std::string> oldPath = reparented ? BuildFolderPath(moving) : std::vector<std::string>{};
+        const int targetIndex = ExplorerInsertionSlot(
+            static_cast<int>(dest.list->size()), reparented ? -1 : from.index, dest.index);
         std::unique_ptr<FolderNode> extracted = std::move((*from.list)[static_cast<std::size_t>(from.index)]);
         from.list->erase(from.list->begin() + from.index);
-        targetIndex = std::clamp(targetIndex, 0, static_cast<int>(dest.list->size()));
         moving->parent = targetFolder;
         dest.list->insert(dest.list->begin() + targetIndex, std::move(extracted));
-        if (oldParent != targetFolder) {
+        if (reparented) {
             RemapHotkeysFolderPrefix(oldPath, BuildFolderPath(moving));
+            ExpandFolderBranch(targetFolder);
         }
-        ExpandFolderBranch(moving);
     }
 
     InsertExplorerItem(targetFolder, ExplorerItem{ ExplorerItemKind::Folder, folderName }, insertIndex);
     if (recordUndo) {
         folderMoveUndo_ = FolderMoveUndo{ folderId, oldParent ? oldParent->id : -1, oldOrderIndex };
     }
-    if (!StartsWith(source, "explorer_")) {
-        currentFolder = targetFolder;
+    if (followMove) {
+        OpenFolder(targetFolder, true);
     }
     if (currentFolder == targetFolder) {
         SelectExplorerFolder(moving, true);
-    } else {
+    } else if (targetFolder && targetFolder->parent == currentFolder) {
         SelectExplorerFolder(targetFolder, true);
+    } else {
+        ClearExplorerSelection();
     }
     debuglog::WriteInfo(
         "[binder] explorer folder moved id=%d source=%.*s",
@@ -1061,7 +1102,6 @@ bool BinderModule::Impl::MoveFolderToCategoryRoot(
 
     targetCategory->folders.push_back(std::move(extracted));
     targetCategory->rootItems.push_back(ExplorerItem{ ExplorerItemKind::Folder, newName });
-    targetCategory->lastOpenFolderPath.clear();
 
     const std::vector<std::string> newPath{ newName };
     for (HotkeyEntry& hotkey : hotkeys) {
@@ -1070,6 +1110,9 @@ bool BinderModule::Impl::MoveFolderToCategoryRoot(
             hotkey.folderPath = ReplacePathPrefix(hotkey.folderPath, oldPath, newPath);
         }
     }
+    std::erase_if(sourceCategory.navigationBackStack, [&](const auto& path) {
+        return PathStartsWith(path, oldPath);
+    });
 
     folderMoveUndo_.reset();
     ClearExplorerSelection();
@@ -1158,6 +1201,9 @@ bool BinderModule::Impl::MoveFolderToCategoryDirectory(
             hotkey.folderPath = ReplacePathPrefix(hotkey.folderPath, oldPath, newPath);
         }
     }
+    std::erase_if(sourceCategory.navigationBackStack, [&](const auto& path) {
+        return PathStartsWith(path, oldPath);
+    });
 
     if (IsUnderOrEqual(movedFolder, currentFolder)) {
         currentFolder = from.listParent;
@@ -1167,7 +1213,7 @@ bool BinderModule::Impl::MoveFolderToCategoryDirectory(
     currentFolder = targetFolder;
     targetCategory->lastOpenFolderPath = targetFolderPath;
     SelectExplorerFolder(movedFolder, true);
-    ExpandFolderBranch(movedFolder);
+    ExpandFolderBranch(targetFolder);
 
     debuglog::WriteInfo(
         "[binder] folder moved id=%d source=%.*s category=%s oldPath=%s newPath=%s",
@@ -1215,25 +1261,14 @@ ExplorerDirectoryDropStatus BinderModule::Impl::CanDropExplorerPayloadToDirector
         return ExplorerDirectoryDropStatus::Invalid;
     }
     FolderNode* moving = (*from.list)[static_cast<std::size_t>(from.index)].get();
-    if (!moving || IsUnderOrEqual(moving, targetFolder)) {
+    FolderListPos dest{ targetFolder ? &targetFolder->children : &ActiveFolders(), 0, targetFolder };
+    if (!moving || !IsValidFolderDropTarget(from, dest, nullptr)) {
         return ExplorerDirectoryDropStatus::Invalid;
     }
     if (rejectNoop && moving->parent == targetFolder) {
         return ExplorerDirectoryDropStatus::Noop;
     }
 
-    bool noop = false;
-    const bool valid = CanMoveFolderToExplorerDirectory(
-        folderId,
-        targetFolder,
-        static_cast<int>(ItemsForFolder(targetFolder).size()),
-        &noop);
-    if (!valid) {
-        return ExplorerDirectoryDropStatus::Invalid;
-    }
-    if (rejectNoop && noop) {
-        return ExplorerDirectoryDropStatus::Noop;
-    }
     return ExplorerDirectoryDropStatus::Accept;
 }
 
@@ -1280,10 +1315,10 @@ bool BinderModule::Impl::DropExplorerPayloadToTwoPaneDirectory(
         return false;
     }
 
-    FolderNode* preservedFolder = currentFolder;
-    const ExplorerSelection preservedSelection = explorerSelection;
+    ExplorerSelection preservedSelection = explorerSelection;
     FolderNode* preservedSelectedFolder = selectedFolder;
     const int preservedSelectedBindIndex = selectedBindIndex;
+    const bool preservedScrollPending = explorerSelectionScrollPending;
 
     bool moved = false;
     if (IsExplorerBindDragPayload(payload)) {
@@ -1309,17 +1344,14 @@ bool BinderModule::Impl::DropExplorerPayloadToTwoPaneDirectory(
         return false;
     }
 
-    currentFolder = preservedFolder;
     if (IsExplorerSelectionVisibleInFolder(preservedSelection, currentFolder)) {
-        explorerSelection = preservedSelection;
+        explorerSelection = std::move(preservedSelection);
         selectedFolder = preservedSelectedFolder;
         selectedBindIndex = preservedSelectedBindIndex;
+        explorerSelectionScrollPending = preservedScrollPending;
     } else {
         ClearExplorerSelection();
     }
-    explorerSelectionScrollPending = false;
-    ActiveCategory().lastOpenFolderPath = CurrentFolderPath();
-    SaveConfig();
     return true;
 }
 
@@ -1331,7 +1363,8 @@ ExplorerDirectoryDropStatus BinderModule::Impl::DrawExplorerDirectoryDropTarget(
     const bool rejectCurrentFolder,
     const bool rejectNoop) {
     const ImGuiPayload* activePayload = ActiveExplorerDragPayload();
-    if (!activePayload) {
+    if (!activePayload || !ImGui::IsMouseHoveringRect(rect.Min, rect.Max, true)
+        || !ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
         return ExplorerDirectoryDropStatus::None;
     }
 
@@ -1344,8 +1377,7 @@ ExplorerDirectoryDropStatus BinderModule::Impl::DrawExplorerDirectoryDropTarget(
         status = CanDropExplorerPayloadToDirectory(activePayload, targetFolder, rejectNoop);
     }
 
-    const bool hovered = ImGui::IsMouseHoveringRect(rect.Min, rect.Max, true);
-    if (hovered && status != ExplorerDirectoryDropStatus::None) {
+    if (status != ExplorerDirectoryDropStatus::None) {
         ImDrawList* drawList = ImGui::GetWindowDrawList();
         ImU32 borderColor = ImGui::GetColorU32(ImGuiCol_DragDropTarget);
         ImVec4 fill = ImGui::ColorConvertU32ToFloat4(borderColor);
@@ -1358,7 +1390,7 @@ ExplorerDirectoryDropStatus BinderModule::Impl::DrawExplorerDirectoryDropTarget(
         drawList->AddRectFilled(rect.Min, rect.Max, ImGui::GetColorU32(fill), ScaleUi(4.0f));
         drawList->AddRect(rect.Min, rect.Max, borderColor, ScaleUi(4.0f), ScaleUi(1.5f), ImDrawFlags_StrokeLegacy);
 
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
             UiSettings& ui = UiSettings::Instance();
             const char* tooltip = ui.Text(UiText::BinderDropMoveHere);
             if (!activeCategoryTarget) {
@@ -1372,26 +1404,13 @@ ExplorerDirectoryDropStatus BinderModule::Impl::DrawExplorerDirectoryDropTarget(
         }
     }
 
-    if (!activeCategoryTarget || (rejectCurrentFolder && targetFolder == currentFolder)) {
-        return status;
-    }
-
-    if (ImGui::BeginDragDropTarget()) {
-        const ExplorerDirectoryDropStatus targetStatus =
-            CanDropExplorerPayloadToDirectory(activePayload, targetFolder, rejectNoop);
-        if (targetStatus == ExplorerDirectoryDropStatus::Accept) {
-            if (const ImGuiPayload* payload =
-                    ImGui::AcceptDragDropPayload(kBindDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
-                if (payload->IsDelivery()) {
-                    DropExplorerPayloadToDirectory(payload, targetFolder, source);
-                }
-            }
-            if (const ImGuiPayload* payload =
-                    ImGui::AcceptDragDropPayload(kFolderDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
-                if (payload->IsDelivery()) {
-                    DropExplorerPayloadToDirectory(payload, targetFolder, source);
-                }
-            }
+    if (status == ExplorerDirectoryDropStatus::Accept && ImGui::BeginDragDropTarget()) {
+        if (!IsExplorerBindDragPayload(activePayload)) {
+            folderDropTarget_ = FolderDropTarget{ targetFolder, static_cast<int>(ItemsForFolder(targetFolder).size()), source };
+        } else if (const ImGuiPayload* payload =
+                ImGui::AcceptDragDropPayload(kBindDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+            payload && payload->IsDelivery()) {
+            DropExplorerPayloadToDirectory(payload, targetFolder, source);
         }
         ImGui::EndDragDropTarget();
     }
@@ -1435,44 +1454,37 @@ int BinderModule::Impl::MoveHotkeysFromFolderPath(
 }
 
 int BinderModule::Impl::DeleteHotkeysFromFolderPath(const std::vector<std::string>& fromPath) {
-    int removed = 0;
     const std::string categoryId = ActiveCategory().id;
     std::vector<std::uint64_t> runtimeIdsToStop;
     runtimeIdsToStop.reserve(hotkeys.size());
+    const auto inRemovedFolder = [&](const HotkeyEntry& hotkey) {
+        return hotkey.categoryId == categoryId && PathStartsWith(hotkey.folderPath, fromPath);
+    };
     for (const HotkeyEntry& hotkey : hotkeys) {
-        if (hotkey.categoryId == categoryId && PathStartsWith(hotkey.folderPath, fromPath)) {
+        if (inRemovedFolder(hotkey)) {
             runtimeIdsToStop.push_back(hotkey.runtimeId);
         }
+    }
+    if (runtimeIdsToStop.empty()) {
+        return 0;
     }
     for (const std::uint64_t runtimeId : runtimeIdsToStop) {
         StopHotkeyByRuntimeId(runtimeId);
     }
-    for (const HotkeyEntry& hotkey : hotkeys) {
-        if (hotkey.categoryId == categoryId && PathStartsWith(hotkey.folderPath, fromPath)) {
-            RemoveBindFromExplorerOrders(hotkey.orderId);
-        }
-    }
 
-    hotkeys.erase(
-        std::remove_if(hotkeys.begin(), hotkeys.end(), [&](const HotkeyEntry& hotkey) {
-            if (hotkey.categoryId != categoryId || !PathStartsWith(hotkey.folderPath, fromPath)) {
-                return false;
-            }
-            ++removed;
-            return true;
-        }),
-        hotkeys.end());
-
-    if (removed > 0) {
-        RefreshNumbers();
-        if (explorerSelection.kind == ExplorerSelectionKind::Bind) {
+    // The caller immediately removes the owning folder and all its item lists.
+    const auto removed = std::erase_if(hotkeys, inRemovedFolder);
+    RefreshNumbers();
+    if (explorerSelection.kind == ExplorerSelectionKind::Bind) {
+        selectedBindIndex = FindHotkeyIndexByOrderId(explorerSelection.bindOrderId);
+        if (selectedBindIndex < 0) {
             ClearExplorerSelection();
         }
-        bindDeleteTarget = -1;
-        moveBindTarget = -1;
-        bindLinesTarget = -1;
     }
-    return removed;
+    bindDeleteTarget = -1;
+    moveBindTarget = -1;
+    bindLinesTarget = -1;
+    return static_cast<int>(removed);
 }
 
 void BinderModule::Impl::MoveBindToFolderPath(
@@ -1765,10 +1777,8 @@ void BinderModule::Impl::ApplyFolderMoveUndo() {
     int insertIndex = undo.oldOrderIndex;
     if (folder->parent == parent) {
         const auto& items = ItemsForFolder(parent);
-        const auto current = std::find_if(items.begin(), items.end(), [&](const ExplorerItem& item) {
-            return item.kind == ExplorerItemKind::Folder && item.key == folder->name;
-        });
-        if (current != items.end() && std::distance(items.begin(), current) < insertIndex) {
+        const int currentIndex = FindExplorerItemIndex(items, ExplorerItemKind::Folder, folder->name);
+        if (currentIndex >= 0 && currentIndex < insertIndex) {
             ++insertIndex;
         }
     }

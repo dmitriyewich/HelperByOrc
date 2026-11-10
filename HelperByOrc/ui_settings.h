@@ -1015,6 +1015,7 @@
     X(NotepadTxtMissing, "Исходный файл удалён. Заметка и её ID сохранены.", "The source file was deleted. The note and its ID are preserved.") \
     X(NotepadTxtUnavailableFormat, "Файл временно недоступен (ошибка %lu).", "The file is temporarily unavailable (error %lu).") \
     X(NotepadTxtConflict, "Файл изменён снаружи во время редактирования. Выберите версию.", "The file changed externally while editing. Choose a version.") \
+    X(NotepadTxtUnsavedDraft, "Черновик сохранён в Блокноте. Откройте редактор и сохраните заметку, чтобы повторить запись в TXT.", "The draft is kept in Notepad. Open the editor and save the note to retry writing to TXT.") \
     X(NotepadTxtUseFile, "Использовать файл", "Use file") \
     X(NotepadTxtAcceptDelete, "Принять удаление", "Accept deletion") \
     X(NotepadTxtOverwriteFile, "Записать версию заметки", "Write note version") \

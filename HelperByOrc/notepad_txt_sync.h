@@ -75,7 +75,7 @@ struct ScanResult {
     ScanMetrics metrics{};
 };
 
-bool DecodeTextBytes(std::string_view bytes, std::string& utf8Text, TextFormat& format);
+bool DecodeTextBytes(std::string_view bytes, std::string& utf8Text, TextFormat& format, bool preferCp1251 = false);
 bool EncodeTextBytes(std::string_view utf8Text, const TextFormat& format, std::string& bytes);
 
 const char* TextEncodingName(TextEncoding value);

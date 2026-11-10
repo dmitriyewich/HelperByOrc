@@ -15,6 +15,7 @@
 #include "ui_settings.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <array>
@@ -30,7 +31,6 @@
 #include <map>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -44,7 +44,6 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::string_view kNotepadSectionName = "notepad";
-constexpr int kNotepadSchemaVersion = 3;
 constexpr wchar_t kNotepadAssetsFolder[] = L"notepad";
 constexpr wchar_t kNotepadImagesFolder[] = L"images";
 constexpr wchar_t kNotepadExportFolder[] = L"export";
@@ -116,12 +115,6 @@ struct OrderItem {
     std::string value{};
 };
 
-struct RowItem {
-    ItemType type = ItemType::Note;
-    std::string value{};
-    std::string label{};
-};
-
 enum class PendingTxtActionKind {
     Save,
     RenameNote,
@@ -162,22 +155,16 @@ struct RenderedEditCache {
     bool valid = false;
 };
 
-struct CopyLinesCache {
+struct PlainPreviewCache {
     std::string source{};
-    std::vector<std::string> lines{};
+    std::vector<MarkupRenderer::PlainLine> lines{};
     bool valid = false;
 };
 
-struct NoteSearchMatch {
-    int previewLine = 0;
-    int sourceLine = 0;
-    std::string preview{};
-};
-
 struct NoteSearchCache {
-    std::string source{};
     std::string query{};
-    std::vector<NoteSearchMatch> matches{};
+    std::uint64_t previewRevision = 0;
+    std::vector<int> matches{};
     int activeIndex = -1;
     bool valid = false;
 };
@@ -501,64 +488,6 @@ std::string LowerUtf8(std::string_view text) {
     return WideToUtf8(wide);
 }
 
-bool StartsSameLineDirective(std::string_view rawLine) {
-    constexpr std::string_view directive = "#sameline";
-    std::size_t begin = 0;
-    while (begin < rawLine.size()
-        && std::isspace(static_cast<unsigned char>(rawLine[begin])) != 0) {
-        ++begin;
-    }
-    if (rawLine.size() - begin < directive.size()) {
-        return false;
-    }
-    for (std::size_t index = 0; index < directive.size(); ++index) {
-        if (std::tolower(static_cast<unsigned char>(rawLine[begin + index]))
-            != directive[index]) {
-            return false;
-        }
-    }
-    const std::size_t boundary = begin + directive.size();
-    return boundary == rawLine.size()
-        || std::isspace(static_cast<unsigned char>(rawLine[boundary])) != 0;
-}
-
-template <typename Callback>
-bool ForEachLogicalPlainLine(std::string_view source, Callback&& callback) {
-    std::stringstream stream{ std::string(source) };
-    std::string rawLine;
-    std::string logicalPlain;
-    int sourceLine = 0;
-    int logicalSourceLine = 0;
-    int previewLine = -1;
-    bool hasLogicalLine = false;
-
-    const auto flush = [&]() {
-        return !hasLogicalLine || callback(previewLine, logicalSourceLine, logicalPlain);
-    };
-    while (std::getline(stream, rawLine)) {
-        const bool continuesPrevious = hasLogicalLine && StartsSameLineDirective(rawLine);
-        if (!continuesPrevious) {
-            if (!flush()) {
-                return false;
-            }
-            ++previewLine;
-            logicalSourceLine = sourceLine;
-            logicalPlain.clear();
-            hasLogicalLine = true;
-        }
-
-        const std::string segment = TrimAscii(MarkupRenderer::StripMarkupLine(rawLine));
-        if (!segment.empty()) {
-            if (!logicalPlain.empty()) {
-                logicalPlain.push_back(' ');
-            }
-            logicalPlain += segment;
-        }
-        ++sourceLine;
-    }
-    return flush();
-}
-
 std::string UpperUtf8(std::string_view text) {
     std::wstring wide = Utf8ToWide(text);
     if (wide.empty()) {
@@ -580,7 +509,7 @@ int ImGuiStringResizeCallback(ImGuiInputTextCallbackData* data) {
     if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
         userData->value->resize(static_cast<std::size_t>(data->BufTextLen));
         data->Buf = userData->value->data();
-    } else if (data->EventFlag == ImGuiInputTextFlags_CallbackEdit && userData->cursor) {
+    } else if (userData->cursor) {
         *userData->cursor = data->CursorPos;
     }
     return 0;
@@ -600,7 +529,7 @@ bool InputTextString(
         label,
         value.data(),
         value.capacity() + 1,
-        flags | ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_CallbackEdit,
+        flags | ImGuiInputTextFlags_CallbackResize,
         ImGuiStringResizeCallback,
         &userData);
 }
@@ -621,7 +550,7 @@ bool InputTextWithHintString(
         hint,
         value.data(),
         value.capacity() + 1,
-        flags | ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_CallbackEdit,
+        flags | ImGuiInputTextFlags_CallbackResize,
         ImGuiStringResizeCallback,
         &userData);
 }
@@ -641,7 +570,7 @@ bool InputTextMultilineString(
         value.data(),
         value.capacity() + 1,
         size,
-        flags | ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_CallbackEdit,
+        flags | ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_CallbackAlways,
         ImGuiStringResizeCallback,
         &userData);
 }
@@ -725,7 +654,8 @@ bool IsValidFolderName(std::string_view name) {
     if (value.empty()) {
         return false;
     }
-    return value.find('/') == std::string::npos && value.find('\\') == std::string::npos;
+    return value != "." && value != ".."
+        && value.find('/') == std::string::npos && value.find('\\') == std::string::npos;
 }
 
 std::string SanitizeFileStem(std::string_view value, std::string_view fallback) {
@@ -754,7 +684,7 @@ std::string SanitizeFileStem(std::string_view value, std::string_view fallback) 
             && (stemUpper.starts_with("COM") || stemUpper.starts_with("LPT"))
             && stemUpper[3] >= '1' && stemUpper[3] <= '9');
     if (reserved) {
-        utf8 += "_";
+        utf8.insert(dot == std::string::npos ? utf8.size() : dot, "_");
     }
     return utf8;
 }
@@ -959,8 +889,9 @@ struct NotepadModule::Impl {
     std::string selectedNoteId;
     std::string builtinInstructionId{ notepadbuiltin::DefaultId() };
     std::string selectedFolderPath;
-    ItemType selectedType = ItemType::Note;
     std::string allNotesSearchQuery;
+    std::string visibleFolder;
+    bool showingSearchResults = false;
     bool editing = false;
     bool editDirty = false;
     bool applyTags = true;
@@ -973,18 +904,22 @@ struct NotepadModule::Impl {
     AllNotesSearchCache allNotesSearchCache{};
     PendingAllNotesSearchReveal pendingAllNotesSearchReveal{};
     int noteSearchScrollLine = -1;
+    bool revealGlobalResult = false;
     int editCursor = -1;
+    ImGuiID editorInputId = 0;
     PendingModal pendingModal = PendingModal::None;
     bool modalOpenRequested = false;
     std::string modalBuffer;
     std::string modalTarget;
     std::string statusMessage;
     std::string txtOperationPendingStatusMessage;
+    std::string pendingDuplicateNoteId;
     MarkupRenderer renderer;
     icon_picker::State iconPickerState{};
     RenderedNoteCache renderedNoteCache{};
     RenderedEditCache renderedEditCache{};
-    CopyLinesCache copyLinesCache{};
+    PlainPreviewCache plainPreviewCache{};
+    std::uint64_t plainPreviewRevision = 0;
     RenderStats lastRenderStats{};
     std::uint64_t idCounter = 0;
     std::uint64_t modelRevision = 0;
@@ -1034,7 +969,7 @@ struct NotepadModule::Impl {
         iconPickerState = {};
         renderedNoteCache = {};
         renderedEditCache = {};
-        copyLinesCache = {};
+        plainPreviewCache = {};
         noteSearchCache = {};
         allNotesSearchCache = {};
         pendingAllNotesSearchReveal = {};
@@ -1070,7 +1005,7 @@ struct NotepadModule::Impl {
         iconPickerState = {};
         renderedNoteCache = {};
         renderedEditCache = {};
-        copyLinesCache = {};
+        plainPreviewCache = {};
         noteSearchCache = {};
         allNotesSearchCache = {};
         pendingAllNotesSearchReveal = {};
@@ -1156,7 +1091,6 @@ struct NotepadModule::Impl {
 
     fs::path ImagesDirectoryPath() {
         EnsureLoaded();
-        EnsureAssetDirectories();
         return ImagesDirectory();
     }
 
@@ -1310,7 +1244,7 @@ struct NotepadModule::Impl {
     std::vector<notepadtxt::FileSnapshot> TxtScannerCache() const {
         std::vector<notepadtxt::FileSnapshot> cachedFiles;
         for (const NoteEntry& note : notes) {
-            if (!note.txtSource) {
+            if (!note.txtSource || note.txtSource->writePendingRecovery || note.txtSource->conflict) {
                 continue;
             }
             notepadtxt::FileSnapshot snapshot;
@@ -1347,9 +1281,11 @@ struct NotepadModule::Impl {
         std::unordered_map<std::string, std::vector<std::size_t>> notesByPath;
         std::unordered_map<std::string, std::vector<std::size_t>> notesByIdentity;
         std::unordered_map<std::string, std::vector<std::string>> scanPathsByIdentity;
+        std::unordered_map<std::string, std::string_view> scannedIdentitiesByPath;
         notesByPath.reserve(notes.size());
         notesByIdentity.reserve(notes.size());
         scanPathsByIdentity.reserve(pending->files.size());
+        scannedIdentitiesByPath.reserve(pending->files.size());
         for (std::size_t index = 0; index < notes.size(); ++index) {
             const NoteEntry& note = notes[index];
             if (!note.txtSource) {
@@ -1364,12 +1300,23 @@ struct NotepadModule::Impl {
             if (notepadbuiltin::IsInstructionSource(snapshot.relativePath)) {
                 continue;
             }
+            std::string pathKey = TxtSourcePathKey(snapshot.relativePath);
+            scannedIdentitiesByPath.emplace(pathKey, snapshot.version.identity);
             if (!snapshot.version.identity.empty()) {
-                scanPathsByIdentity[snapshot.version.identity].push_back(TxtSourcePathKey(snapshot.relativePath));
+                scanPathsByIdentity[snapshot.version.identity].push_back(std::move(pathKey));
             }
         }
 
-        std::set<std::string> matchedIds;
+        std::unordered_set<std::string> matchedIds;
+        matchedIds.reserve(pending->files.size());
+        std::unordered_map<std::string, std::string> resolvedFolders;
+        const auto resolveFolder = [&](std::string_view relativePath) -> const std::string& {
+            const auto [it, inserted] = resolvedFolders.try_emplace(TxtSourceFolderPath(relativePath));
+            if (inserted) {
+                it->second = EnsureTxtFolderHierarchy(it->first);
+            }
+            return it->second;
+        };
         std::size_t created = 0;
         std::size_t updated = 0;
         std::size_t missing = 0;
@@ -1380,7 +1327,8 @@ struct NotepadModule::Impl {
                 continue;
             }
             std::optional<std::size_t> noteIndex;
-            const auto pathIt = notesByPath.find(TxtSourcePathKey(snapshot.relativePath));
+            const std::string pathKey = TxtSourcePathKey(snapshot.relativePath);
+            const auto pathIt = notesByPath.find(pathKey);
             if (pathIt != notesByPath.end() && pathIt->second.size() == 1) {
                 const std::size_t candidateIndex = pathIt->second.front();
                 const TxtSourceState& candidateSource = *notes[candidateIndex].txtSource;
@@ -1388,15 +1336,23 @@ struct NotepadModule::Impl {
                     && candidateSource.version.identity != snapshot.version.identity
                     && scanPathsByIdentity[candidateSource.version.identity].size() == 1
                     && scanPathsByIdentity[candidateSource.version.identity].front()
-                        != TxtSourcePathKey(snapshot.relativePath);
+                        != pathKey;
                 if (!identityMovedElsewhere) {
                     noteIndex = candidateIndex;
                 }
             }
-            if (!noteIndex && !snapshot.version.identity.empty()) {
+            if (!noteIndex && !snapshot.version.identity.empty()
+                && scanPathsByIdentity[snapshot.version.identity].size() == 1) {
                 const auto identityIt = notesByIdentity.find(snapshot.version.identity);
                 if (identityIt != notesByIdentity.end() && identityIt->second.size() == 1) {
-                    noteIndex = identityIt->second.front();
+                    const std::size_t candidate = identityIt->second.front();
+                    // An unreadable original path can still be present beside a new hard link.
+                    const auto old = scannedIdentitiesByPath.find(
+                        TxtSourcePathKey(notes[candidate].txtSource->relativePath));
+                    if (old == scannedIdentitiesByPath.end()
+                        || (!old->second.empty() && old->second != snapshot.version.identity)) {
+                        noteIndex = candidate;
+                    }
                 }
             }
             if (noteIndex && matchedIds.contains(notes[*noteIndex].id)) {
@@ -1410,7 +1366,7 @@ struct NotepadModule::Impl {
                 if (note.title.empty()) {
                     note.title = UiSettings::Instance().Text(UiText::NotepadUntitled);
                 }
-                note.folderPath = EnsureTxtFolderHierarchy(TxtSourceFolderPath(snapshot.relativePath));
+                note.folderPath = resolveFolder(snapshot.relativePath);
                 note.text = std::move(snapshot.text);
                 note.createdAt = UnixTimeNow();
                 note.updatedAt = note.createdAt;
@@ -1434,7 +1390,7 @@ struct NotepadModule::Impl {
                 continue;
             }
             TxtSourceState& source = *note.txtSource;
-            const std::string newFolder = EnsureTxtFolderHierarchy(TxtSourceFolderPath(snapshot.relativePath));
+            const std::string& newFolder = resolveFolder(snapshot.relativePath);
             const std::string newTitle = TxtSourceTitle(snapshot.relativePath);
             if (source.relativePath != snapshot.relativePath) {
                 source.relativePath = snapshot.relativePath;
@@ -1449,29 +1405,35 @@ struct NotepadModule::Impl {
                 note.title = newTitle;
                 modelChanged = true;
             }
-            if (source.missing || source.status != snapshot.status || source.error != snapshot.error) {
+            const bool availabilityChanged = source.missing || source.status != snapshot.status
+                || source.error != snapshot.error;
+            if (availabilityChanged) {
                 source.missing = false;
                 source.status = snapshot.status;
                 source.error = snapshot.error;
                 modelChanged = true;
             }
             if (snapshot.status != notepadtxt::FileStatus::Ready) {
-                if (!SameTxtVersion(source.version, snapshot.version)) {
+                if (!snapshot.version.identity.empty() && !SameTxtVersion(source.version, snapshot.version)) {
                     source.version = snapshot.version;
                     modelChanged = true;
                 }
-                modelChanged = true;
-                debuglog::WriteError(
-                    "[notepad][txt] source unavailable id=%s path=%s status=%s error=%lu",
-                    note.id.c_str(),
-                    snapshot.relativePath.c_str(),
-                    TxtFileStatusName(snapshot.status),
-                    snapshot.error);
+                if (availabilityChanged) {
+                    debuglog::WriteError(
+                        "[notepad][txt] source unavailable id=%s path=%s status=%s error=%lu",
+                        note.id.c_str(),
+                        snapshot.relativePath.c_str(),
+                        TxtFileStatusName(snapshot.status),
+                        snapshot.error);
+                }
                 continue;
             }
 
             if (source.conflict) {
-                if (!snapshot.bodyReused) {
+                if (!snapshot.bodyReused && (source.pendingExternalMissing
+                    || !SameTxtVersion(source.pendingVersion, snapshot.version)
+                    || !SameTxtFormat(source.pendingFormat, snapshot.format)
+                    || source.pendingExternalText != snapshot.text)) {
                     source.pendingExternalMissing = false;
                     source.pendingExternalText = std::move(snapshot.text);
                     source.pendingFormat = snapshot.format;
@@ -1481,9 +1443,19 @@ struct NotepadModule::Impl {
                 continue;
             }
 
+            if (snapshot.bodyReused && source.writePendingRecovery) {
+                continue;
+            }
+            const bool editingThisNote = editing && selectedNoteId == note.id;
             const bool externalContentChanged = !snapshot.bodyReused
-                && (source.version.contentHash != snapshot.version.contentHash || source.writePendingRecovery);
-            if (externalContentChanged && editing && editDirty && selectedNoteId == note.id) {
+                && note.text != snapshot.text;
+            if (externalContentChanged && source.writePendingRecovery
+                && SameTxtVersion(source.version, snapshot.version)) {
+                // The previous write did not land and the original file still exists.
+                continue;
+            }
+            if (externalContentChanged
+                && ((editingThisNote && editDirty) || source.writePendingRecovery)) {
                 source.conflict = true;
                 source.writePendingRecovery = false;
                 source.pendingExternalMissing = false;
@@ -1503,6 +1475,11 @@ struct NotepadModule::Impl {
                 note.text = std::move(snapshot.text);
                 note.updatedAt = UnixTimeNow();
                 renderedNoteCache = {};
+                if (editingThisNote) {
+                    editBuffer = note.text;
+                    ReloadEditorInput();
+                    ++editRevision;
+                }
                 ++updated;
                 modelChanged = true;
             }
@@ -1549,6 +1526,9 @@ struct NotepadModule::Impl {
         }
 
         if (modelChanged) {
+            if (const NoteEntry* selected = FindNote(selectedNoteId)) {
+                currentFolder = selected->folderPath;
+            }
             QueueSave();
         }
         const double applyMs = NotepadPerfNowMs() - beginMs;
@@ -1563,13 +1543,18 @@ struct NotepadModule::Impl {
             pending->metrics.complete ? 1 : 0);
     }
 
-    void ApplyTxtSnapshot(NoteEntry& note, const notepadtxt::FileSnapshot& snapshot) {
+    void ApplyTxtSnapshot(NoteEntry& note, const notepadtxt::FileSnapshot& snapshot, bool write) {
         if (!note.txtSource) {
             return;
         }
         TxtSourceState& source = *note.txtSource;
         source.relativePath = snapshot.relativePath;
-        source.format = snapshot.format;
+        const bool sameContent = !source.version.contentHash.empty()
+            && source.version.contentHash == snapshot.version.contentHash;
+        if ((write || !sameContent) && snapshot.status == notepadtxt::FileStatus::Ready) {
+            source.format = snapshot.format;
+            note.text = snapshot.text;
+        }
         source.version = snapshot.version;
         source.status = snapshot.status;
         source.error = snapshot.error;
@@ -1581,7 +1566,6 @@ struct NotepadModule::Impl {
         source.pendingFormat = {};
         source.pendingVersion = {};
         source.operationPending = false;
-        note.text = snapshot.text;
         note.updatedAt = UnixTimeNow();
         renderedNoteCache = {};
     }
@@ -1634,6 +1618,13 @@ struct NotepadModule::Impl {
                 txtForceRescanOnRestart = true;
                 unsigned long operationError = ERROR_GEN_FAILURE;
                 for (const notepadtxt::OperationItemResult& item : result.items) {
+                    if (item.success) {
+                        if (action.kind == PendingTxtActionKind::DeleteFolder) {
+                            DeleteNoteModel(item.token, false);
+                            modelChanged = true;
+                        }
+                        continue;
+                    }
                     if (item.error != ERROR_SUCCESS) {
                         operationError = item.error;
                     }
@@ -1643,13 +1634,14 @@ struct NotepadModule::Impl {
                     }
                     TxtSourceState& source = *note->txtSource;
                     source.error = item.error;
-                    if ((item.conflict || action.kind == PendingTxtActionKind::Save)
+                    if (action.kind == PendingTxtActionKind::Save && item.conflict
                         && item.snapshot.status == notepadtxt::FileStatus::Ready
                         && !item.snapshot.relativePath.empty()) {
                         source.conflict = true;
                         source.writePendingRecovery = false;
                         source.pendingExternalMissing = false;
                         source.status = notepadtxt::FileStatus::Ready;
+                        source.missing = false;
                         source.pendingExternalText = item.snapshot.text;
                         source.pendingFormat = item.snapshot.format;
                         source.pendingVersion = item.snapshot.version;
@@ -1684,12 +1676,16 @@ struct NotepadModule::Impl {
                 continue;
             }
 
-            for (const notepadtxt::OperationItemResult& item : result.items) {
-                if (NoteEntry* note = FindNote(item.token); note && note->txtSource && item.success) {
-                    ApplyTxtSnapshot(*note, item.snapshot);
-                    modelChanged = true;
+            if (action.kind != PendingTxtActionKind::DeleteNote
+                && action.kind != PendingTxtActionKind::DeleteFolder) {
+                for (const notepadtxt::OperationItemResult& item : result.items) {
+                    if (NoteEntry* note = FindNote(item.token); note && note->txtSource && item.success) {
+                        ApplyTxtSnapshot(*note, item.snapshot, action.kind == PendingTxtActionKind::Save);
+                        modelChanged = true;
+                    }
                 }
             }
+            modelChanged = true;
 
             switch (action.kind) {
             case PendingTxtActionKind::Save:
@@ -1844,7 +1840,7 @@ struct NotepadModule::Impl {
                 note.createdAt = jsonutil::JsonNumberOr<std::uint64_t>(object, "created_at", UnixTimeNow());
                 note.updatedAt = jsonutil::JsonNumberOr<std::uint64_t>(object, "updated_at", note.createdAt);
                 note.txtSource = DeserializeTxtSource(jsonutil::JsonObjectOrNull(object, "source"));
-                if (note.id.empty()) {
+                if (note.id.empty() || FindNote(note.id)) {
                     note.id = GenerateNoteId();
                 }
                 if (note.txtSource && notepadbuiltin::IsInstructionSource(note.txtSource->relativePath)) {
@@ -1852,9 +1848,7 @@ struct NotepadModule::Impl {
                     legacyInstruction = std::move(note);
                     continue;
                 }
-                if (!FindNote(note.id)) {
-                    notes.push_back(std::move(note));
-                }
+                notes.push_back(std::move(note));
             }
         }
 
@@ -1895,7 +1889,7 @@ struct NotepadModule::Impl {
         NormalizeModel();
         StartTxtSync();
         if (storageResult.migrated
-            || jsonutil::JsonNumberOr<int>(&section, "schema_version", 0) < kNotepadSchemaVersion) {
+            || jsonutil::JsonNumberOr<int>(&section, "schema_version", 0) < notepadstorage::kSchemaVersion) {
             QueueSave();
         }
         debuglog::WriteInfo(
@@ -2008,7 +2002,7 @@ struct NotepadModule::Impl {
 
     jsonutil::JsonValue SerializeConfig() const {
         jsonutil::JsonObject root;
-        root["schema_version"] = kNotepadSchemaVersion;
+        root["schema_version"] = notepadstorage::kSchemaVersion;
         root["builtin_instruction_id"] = builtinInstructionId;
 
         jsonutil::JsonArray folderArray;
@@ -2052,8 +2046,8 @@ struct NotepadModule::Impl {
     }
 
     void QueueSave(bool searchCorpusChanged = true) {
-        NormalizeModel();
         if (searchCorpusChanged) {
+            NormalizeModel();
             ++modelRevision;
         }
         jsonutil::JsonValue snapshot = SerializeConfig();
@@ -2076,60 +2070,69 @@ struct NotepadModule::Impl {
         }
     }
 
-    void SelectNote(
-        std::string_view id,
-        bool queueSave = true,
-        bool resetSearch = true) {
+    bool SelectNote(std::string_view id, bool queueSave = true) {
+        NoteEntry* note = FindNote(id);
+        if (!note) {
+            return false;
+        }
+        if (selectedNoteId == note->id) {
+            if (currentFolder != note->folderPath) {
+                currentFolder = note->folderPath;
+                if (queueSave) {
+                    QueueSave(false);
+                }
+            }
+            return true;
+        }
+        if (!SaveEditBufferIfNeeded()) {
+            return false;
+        }
+        ResetNoteSearch(true);
+        copyLineMode = false;
+        selectedNoteId = note->id;
+        selectedFolderPath.clear();
+        editing = false;
+        editDirty = false;
+        editBuffer.clear();
+        editorInputId = 0;
+        currentFolder = note->folderPath;
+        if (queueSave) {
+            QueueSave(false);
+        }
+        return true;
+    }
+
+    void SelectFolder(std::string_view path, bool queueSave = true) {
         if (!SaveEditBufferIfNeeded()) {
             return;
         }
-        NoteEntry* note = FindNote(id);
-        if (!note) {
+        const std::string normalized = NormalizeFolderPath(path);
+        if (!normalized.empty() && !FindFolder(normalized)) {
             return;
         }
-        if (resetSearch && selectedNoteId != note->id) {
-            ResetNoteSearch(true);
-        }
-        selectedNoteId = note->id;
-        selectedFolderPath.clear();
-        selectedType = ItemType::Note;
+        selectedFolderPath = normalized;
+        selectedNoteId.clear();
         editing = false;
-        editDirty = false;
-        editBuffer = note->text;
-        editCursor = static_cast<int>(editBuffer.size());
-        currentFolder = note->folderPath;
+        editBuffer.clear();
+        editorInputId = 0;
+        ResetNoteSearch(true);
         if (queueSave) {
             QueueSave(false);
         }
     }
 
-    void SelectFolder(std::string_view path) {
-        if (!SaveEditBufferIfNeeded()) {
-            return;
-        }
-        const std::string normalized = NormalizeFolderPath(path);
-        if (!normalized.empty() && !FindFolder(normalized)) {
-            return;
-        }
-        selectedFolderPath = normalized;
-        selectedNoteId.clear();
-        ResetNoteSearch(true);
-        selectedType = ItemType::Folder;
-    }
-
     void OpenFolder(std::string_view path) {
-        if (!SaveEditBufferIfNeeded()) {
-            return;
-        }
         const std::string normalized = NormalizeFolderPath(path);
-        if (!normalized.empty() && !FindFolder(normalized)) {
+        if ((!normalized.empty() && !FindFolder(normalized)) || !SaveEditBufferIfNeeded()) {
             return;
         }
         currentFolder = normalized;
         selectedFolderPath = normalized;
         selectedNoteId.clear();
+        editing = false;
+        editBuffer.clear();
+        editorInputId = 0;
         ResetNoteSearch(true);
-        selectedType = ItemType::Folder;
         QueueSave(false);
     }
 
@@ -2222,6 +2225,11 @@ struct NotepadModule::Impl {
             ShowTxtOperationPendingStatus();
             return false;
         }
+        if (note.txtSource->conflict || note.txtSource->writePendingRecovery) {
+            statusMessage = UiSettings::Instance().Text(note.txtSource->conflict
+                ? UiText::NotepadTxtConflict : UiText::NotepadTxtUnsavedDraft);
+            return false;
+        }
         notepadtxt::MoveItem item;
         item.token = note.id;
         item.sourceRelativePath = note.txtSource->relativePath;
@@ -2240,6 +2248,11 @@ struct NotepadModule::Impl {
         for (const NoteEntry& note : notes) {
             if (!note.txtSource || note.txtSource->missing || !PathStartsWith(note.folderPath, oldPath)) {
                 continue;
+            }
+            if (note.txtSource->conflict || note.txtSource->writePendingRecovery) {
+                statusMessage = UiSettings::Instance().Text(note.txtSource->conflict
+                    ? UiText::NotepadTxtConflict : UiText::NotepadTxtUnsavedDraft);
+                return false;
             }
             const std::string targetFolder = ReplacePathPrefix(note.folderPath, oldPath, newPath);
             const fs::path sourcePath(Utf8ToWide(note.txtSource->relativePath));
@@ -2269,14 +2282,17 @@ struct NotepadModule::Impl {
         return TrackTxtRequest(requestId, std::move(action), noteIds);
     }
 
-    bool SaveEditBufferIfNeeded() {
-        if (!editing || !editDirty) {
+    bool SaveEditBufferIfNeeded(bool retryDraft = false) {
+        if (!editing || (!editDirty && !retryDraft)) {
             return true;
         }
         NoteEntry* note = FindNote(selectedNoteId);
         if (!note) {
             editing = false;
             editDirty = false;
+            return true;
+        }
+        if (!editDirty && (!note->txtSource || !note->txtSource->writePendingRecovery)) {
             return true;
         }
         if (note->txtSource) {
@@ -2304,14 +2320,21 @@ struct NotepadModule::Impl {
     }
 
     void CreateFolder(std::string_view parent, std::string_view name) {
+        if (TxtOperationPending()) {
+            ShowTxtOperationPendingStatus();
+            return;
+        }
         const std::string cleanName = TrimAscii(name);
         const std::string cleanParent = NormalizeFolderPath(parent);
-        if (!IsValidFolderName(cleanName)) {
+        if (!IsValidFolderName(cleanName) || !FolderExists(cleanParent)) {
             statusMessage = UiSettings::Instance().Text(UiText::NotepadInvalidName);
             return;
         }
         if (FolderNameExists(cleanParent, cleanName)) {
             statusMessage = UiSettings::Instance().Text(UiText::NotepadFolderExists);
+            return;
+        }
+        if (!SaveEditBufferIfNeeded()) {
             return;
         }
         FolderEntry folder;
@@ -2321,12 +2344,20 @@ struct NotepadModule::Impl {
         folders.push_back(folder);
         order.try_emplace(folder.path);
         order[cleanParent].push_back({ ItemType::Folder, folder.path });
-        SelectFolder(folder.path);
+        SelectFolder(folder.path, false);
         QueueSave();
         debuglog::WriteInfo("[notepad] folder created path=%s", folder.path.c_str());
     }
 
-    void CreateNote(std::string_view folderPath, std::string_view title) {
+    void CreateNote(std::string_view folderPath, std::string_view title,
+        std::string text = {}, bool openEditor = true) {
+        if (TxtOperationPending()) {
+            ShowTxtOperationPendingStatus();
+            return;
+        }
+        if (!FolderExists(folderPath) || !SaveEditBufferIfNeeded()) {
+            return;
+        }
         NoteEntry note;
         note.id = GenerateNoteId();
         note.title = TrimAscii(title);
@@ -2334,21 +2365,26 @@ struct NotepadModule::Impl {
             note.title = UiSettings::Instance().Text(UiText::NotepadUntitled);
         }
         note.folderPath = NormalizeFolderPath(folderPath);
+        note.text = std::move(text);
         note.createdAt = UnixTimeNow();
         note.updatedAt = note.createdAt;
-        notes.push_back(note);
-        order[note.folderPath].push_back({ ItemType::Note, note.id });
-        SelectNote(note.id, false);
-        editing = true;
-        editBuffer = note.text;
-        editDirty = false;
+        NoteEntry& created = notes.emplace_back(std::move(note));
+        order[created.folderPath].push_back({ ItemType::Note, created.id });
+        SelectNote(created.id, false);
+        if (openEditor) {
+            BeginEditingNote(created);
+        }
         QueueSave();
-        debuglog::WriteInfo("[notepad] note created id=%s folder=%s", note.id.c_str(), note.folderPath.c_str());
+        debuglog::WriteInfo("[notepad] note created id=%s folder=%s", created.id.c_str(), created.folderPath.c_str());
     }
 
     void DuplicateNote(std::string_view id) {
+        if (TxtOperationPending()) {
+            ShowTxtOperationPendingStatus();
+            return;
+        }
         const NoteEntry* original = FindNote(id);
-        if (!original || original->builtin) {
+        if (!original || original->builtin || !SaveEditBufferIfNeeded()) {
             return;
         }
         NoteEntry copy = *original;
@@ -2528,16 +2564,19 @@ struct NotepadModule::Impl {
         }
         if (dragged.type == ItemType::Note) {
             NoteEntry* note = FindNote(dragged.value);
-            if (!note || !FolderExists(targetDirectory)) {
+            if (!note || !FolderExists(targetDirectory)
+                || (queueSave && !SaveEditBufferIfNeeded())) {
                 return false;
             }
             RemoveOrderItem(dragged);
             note->folderPath = targetDirectory;
             note->updatedAt = UnixTimeNow();
             InsertOrderItem(targetDirectory, dragged, anchor, placement);
-            SelectNote(note->id, false);
             if (queueSave) {
+                SelectNote(note->id, false);
                 QueueSave();
+            } else if (selectedNoteId == note->id) {
+                currentFolder = targetDirectory;
             }
             return true;
         }
@@ -2552,7 +2591,8 @@ struct NotepadModule::Impl {
         }
         const std::string name = BaseName(oldPath);
         std::string newPath = JoinFolderPath(targetDirectory, name);
-        if (newPath != oldPath && FolderNameExists(targetDirectory, name, oldPath)) {
+        if ((newPath != oldPath && FolderNameExists(targetDirectory, name, oldPath))
+            || (queueSave && !SaveEditBufferIfNeeded())) {
             return false;
         }
 
@@ -2579,8 +2619,8 @@ struct NotepadModule::Impl {
             }
         }
         InsertOrderItem(targetDirectory, { ItemType::Folder, newPath }, anchor, placement);
-        SelectFolder(newPath);
         if (queueSave) {
+            SelectFolder(newPath, false);
             QueueSave();
         }
         return true;
@@ -2722,6 +2762,10 @@ struct NotepadModule::Impl {
         std::string targetDirectory,
         std::optional<OrderItem> anchor,
         DropPlacement placement) {
+        if (TxtOperationPending()) {
+            ShowTxtOperationPendingStatus();
+            return false;
+        }
         targetDirectory = NormalizeFolderPath(targetDirectory);
         if (dragged.type == ItemType::Note) {
             NoteEntry* note = FindNote(dragged.value);
@@ -2824,25 +2868,6 @@ struct NotepadModule::Impl {
         return count;
     }
 
-    std::vector<RowItem> BuildRows(std::string_view directory) const {
-        const std::string normalized = NormalizeFolderPath(directory);
-        std::vector<RowItem> rows;
-        const auto orderIt = order.find(normalized);
-        if (orderIt == order.end()) {
-            return rows;
-        }
-        for (const OrderItem& item : orderIt->second) {
-            if (item.type == ItemType::Folder) {
-                if (const FolderEntry* folder = FindFolder(item.value)) {
-                    rows.push_back({ ItemType::Folder, folder->path, BaseName(folder->path) });
-                }
-            } else if (const NoteEntry* note = FindNote(item.value)) {
-                rows.push_back({ ItemType::Note, note->id, note->title });
-            }
-        }
-        return rows;
-    }
-
     std::vector<const NoteEntry*> FavoriteNotes() const {
         std::vector<const NoteEntry*> result;
         for (const NoteEntry& note : notes) {
@@ -2936,17 +2961,32 @@ struct NotepadModule::Impl {
         copyLineMode = false;
     }
 
+    const std::vector<MarkupRenderer::PlainLine>& PlainPreviewLines(std::string_view source) {
+        if (!plainPreviewCache.valid || plainPreviewCache.source != source) {
+            plainPreviewCache.source = source;
+            plainPreviewCache.lines = MarkupRenderer::PlainLines(source);
+            plainPreviewCache.valid = true;
+            ++plainPreviewRevision;
+        }
+        return plainPreviewCache.lines;
+    }
+
     void RebuildNoteSearch(std::string_view source) {
+        const auto& lines = PlainPreviewLines(source);
         if (noteSearchCache.valid
-            && noteSearchCache.source == source
+            && noteSearchCache.previewRevision == plainPreviewRevision
             && noteSearchCache.query == noteSearchQuery) {
             return;
         }
 
+        const bool scrollRequested = noteSearchScrollLine >= 0;
+        const int previousIndex = noteSearchCache.query == noteSearchQuery
+            ? noteSearchCache.activeIndex : -1;
         noteSearchCache = {};
-        noteSearchCache.source = std::string(source);
         noteSearchCache.query = noteSearchQuery;
+        noteSearchCache.previewRevision = plainPreviewRevision;
         noteSearchCache.valid = true;
+        noteSearchScrollLine = -1;
         if (noteSearchQuery.empty()) {
             return;
         }
@@ -2956,25 +2996,22 @@ struct NotepadModule::Impl {
             return;
         }
 
-        ForEachLogicalPlainLine(
-            source,
-            [&](int previewLine, int sourceLine, const std::string& plain) {
-                const std::string loweredPlain = LowerUtf8(plain);
-                std::size_t position = 0;
-                while ((position = loweredPlain.find(loweredQuery, position)) != std::string::npos) {
-                    NoteSearchMatch match;
-                    match.previewLine = std::max(0, previewLine);
-                    match.sourceLine = sourceLine;
-                    match.preview = plain;
-                    noteSearchCache.matches.push_back(std::move(match));
-                    position += std::max<std::size_t>(1, loweredQuery.size());
-                }
-                return true;
-            });
+        for (std::size_t index = 0; index < lines.size(); ++index) {
+            const std::string loweredPlain = LowerUtf8(lines[index].text);
+            std::size_t position = 0;
+            while ((position = loweredPlain.find(loweredQuery, position)) != std::string::npos) {
+                noteSearchCache.matches.push_back(static_cast<int>(index));
+                position += loweredQuery.size();
+            }
+        }
 
         if (!noteSearchCache.matches.empty()) {
-            noteSearchCache.activeIndex = 0;
-            noteSearchScrollLine = noteSearchCache.matches.front().previewLine;
+            noteSearchCache.activeIndex = std::clamp(
+                previousIndex, 0, static_cast<int>(noteSearchCache.matches.size()) - 1);
+            if (previousIndex < 0 || scrollRequested) {
+                noteSearchScrollLine = noteSearchCache.matches[
+                    static_cast<std::size_t>(noteSearchCache.activeIndex)];
+            }
         }
     }
 
@@ -3005,46 +3042,51 @@ struct NotepadModule::Impl {
             restoreSourceLine = active.sourceLine;
         }
 
+        const std::string loweredQuery = LowerUtf8(allNotesSearchQuery);
+        const std::string previousQuery = LowerUtf8(allNotesSearchCache.query);
+        const bool refining = allNotesSearchCache.valid && !allNotesSearchCache.truncated
+            && !previousQuery.empty() && loweredQuery.starts_with(previousQuery)
+            && allNotesSearchCache.modelRevision == modelRevision
+            && allNotesSearchCache.draftNoteId == draftNoteId
+            && allNotesSearchCache.editRevision == draftRevision;
+        auto previousMatches = refining
+            ? std::move(allNotesSearchCache.matches) : std::vector<AllNotesSearchMatch>{};
         allNotesSearchCache = {};
         allNotesSearchCache.query = allNotesSearchQuery;
         allNotesSearchCache.modelRevision = modelRevision;
         allNotesSearchCache.draftNoteId = draftNoteId;
         allNotesSearchCache.editRevision = draftRevision;
         allNotesSearchCache.valid = true;
-        if (allNotesSearchQuery.empty()) {
-            return;
-        }
-
-        const std::string loweredQuery = LowerUtf8(allNotesSearchQuery);
         if (loweredQuery.empty()) {
             return;
         }
 
-        for (const NoteEntry& note : notes) {
-            const std::string& source = editing && note.id == selectedNoteId
-                ? editBuffer
-                : note.text;
-            ForEachLogicalPlainLine(
-                source,
-                [&](int previewLine, int sourceLine, const std::string& plain) {
-                    if (LowerUtf8(plain).find(loweredQuery) != std::string::npos) {
-                        AllNotesSearchMatch match;
-                        match.noteId = note.id;
-                        match.noteTitle = note.title;
-                        match.folderPath = note.folderPath;
-                        match.previewLine = std::max(0, previewLine);
-                        match.sourceLine = sourceLine;
-                        match.preview = plain;
-                        allNotesSearchCache.matches.push_back(std::move(match));
-                        if (allNotesSearchCache.matches.size() >= kMaximumAllNotesSearchResults) {
-                            allNotesSearchCache.truncated = true;
-                            return false;
-                        }
+        if (refining) {
+            std::erase_if(previousMatches, [&](const AllNotesSearchMatch& match) {
+                return LowerUtf8(match.preview).find(loweredQuery) == std::string::npos;
+            });
+            allNotesSearchCache.matches = std::move(previousMatches);
+        } else {
+            for (const NoteEntry& note : notes) {
+                const std::string& source = editing && note.id == selectedNoteId ? editBuffer : note.text;
+                auto lines = MarkupRenderer::PlainLines(source);
+                for (std::size_t index = 0; index < lines.size(); ++index) {
+                    auto& line = lines[index];
+                    if (LowerUtf8(line.text).find(loweredQuery) == std::string::npos) {
+                        continue;
                     }
-                    return true;
-                });
-            if (allNotesSearchCache.truncated) {
-                break;
+                    if (allNotesSearchCache.matches.size() == kMaximumAllNotesSearchResults) {
+                        allNotesSearchCache.truncated = true;
+                        break;
+                    }
+                    allNotesSearchCache.matches.push_back({
+                        note.id, note.title, note.folderPath, static_cast<int>(index),
+                        line.sourceLine, std::move(line.text),
+                    });
+                }
+                if (allNotesSearchCache.truncated) {
+                    break;
+                }
             }
         }
 
@@ -3079,7 +3121,7 @@ struct NotepadModule::Impl {
         if (found != allNotesSearchCache.matches.end()) {
             allNotesSearchCache.activeIndex = static_cast<int>(
                 std::distance(allNotesSearchCache.matches.begin(), found));
-            noteSearchScrollLine = found->previewLine;
+            revealGlobalResult = true;
         }
         pendingAllNotesSearchReveal = {};
     }
@@ -3091,19 +3133,14 @@ struct NotepadModule::Impl {
 
         const AllNotesSearchMatch match =
             allNotesSearchCache.matches[static_cast<std::size_t>(index)];
-        allNotesSearchCache.activeIndex = index;
-        if (match.noteId == selectedNoteId) {
-            ResetNoteSearch(true);
-            pendingAllNotesSearchReveal = {};
-            noteSearchScrollLine = match.previewLine;
+        if (!SelectNote(match.noteId)) {
             return;
         }
-
+        allNotesSearchCache.activeIndex = index;
+        ResetNoteSearch(true);
+        copyLineMode = false;
+        revealGlobalResult = true;
         pendingAllNotesSearchReveal = { match.noteId, match.sourceLine };
-        SelectNote(match.noteId);
-        if (selectedNoteId != match.noteId) {
-            pendingAllNotesSearchReveal = {};
-        }
     }
 
     void AdvanceAllNotesSearch(int direction) {
@@ -3129,16 +3166,15 @@ struct NotepadModule::Impl {
         }
         const int current = std::clamp(noteSearchCache.activeIndex, 0, count - 1);
         noteSearchCache.activeIndex = (current + direction % count + count) % count;
-        noteSearchScrollLine = noteSearchCache.matches[static_cast<std::size_t>(
-            noteSearchCache.activeIndex)].previewLine;
+        noteSearchScrollLine = noteSearchCache.matches[static_cast<std::size_t>(noteSearchCache.activeIndex)];
     }
 
-    int ActiveNoteSearchLine() const {
+    int ActiveNoteSearchLine(std::string_view rendered) {
         if (noteSearchOpen
             && noteSearchCache.activeIndex >= 0
             && noteSearchCache.activeIndex < static_cast<int>(noteSearchCache.matches.size())) {
             return noteSearchCache.matches[static_cast<std::size_t>(
-                noteSearchCache.activeIndex)].previewLine;
+                noteSearchCache.activeIndex)];
         }
         if (!allNotesSearchQuery.empty()
             && allNotesSearchCache.activeIndex >= 0
@@ -3146,7 +3182,24 @@ struct NotepadModule::Impl {
                 < static_cast<int>(allNotesSearchCache.matches.size())) {
             const AllNotesSearchMatch& match = allNotesSearchCache.matches[
                 static_cast<std::size_t>(allNotesSearchCache.activeIndex)];
-            return match.noteId == selectedNoteId ? match.previewLine : -1;
+            if (match.noteId != selectedNoteId) {
+                return -1;
+            }
+            const auto& lines = PlainPreviewLines(rendered);
+            const auto index = static_cast<std::size_t>(match.previewLine);
+            if (index < lines.size() && lines[index].text == match.preview) {
+                return match.previewLine;
+            }
+            // Tags may introduce new lines. Only reveal an identifiable rendered line.
+            const auto found = std::find_if(lines.begin(), lines.end(), [&](const auto& line) {
+                return line.text == match.preview;
+            });
+            if (found != lines.end()
+                && std::none_of(std::next(found), lines.end(), [&](const auto& line) {
+                    return line.text == match.preview;
+                })) {
+                return static_cast<int>(found - lines.begin());
+            }
         }
         return -1;
     }
@@ -3300,16 +3353,18 @@ struct NotepadModule::Impl {
         ImGui::SetNextItemWidth(compact
             ? -1.0f
             : std::max(ScaleUi(120.0f), ImGui::GetContentRegionAvail().x - controlsWidth));
-        InputTextWithHintString(
+        const bool submitted = InputTextWithHintString(
             "##notepad_find_in_note",
             ui.Text(UiText::NotepadSearchInNoteHint),
             noteSearchQuery,
-            ImGuiInputTextFlags_None,
+            ImGuiInputTextFlags_EnterReturnsTrue,
             128);
-        const bool searchInputActive = ImGui::IsItemActive();
         RebuildNoteSearch(source);
+        if (submitted) {
+            AdvanceNoteSearch(ImGui::GetIO().KeyShift ? -1 : 1);
+            noteSearchFocus = true;
+        }
         const int matchCount = static_cast<int>(noteSearchCache.matches.size());
-        const int activeIndex = noteSearchCache.activeIndex;
 
         if (!compact) {
             ImGui::SameLine();
@@ -3331,12 +3386,14 @@ struct NotepadModule::Impl {
         ImGui::EndDisabled();
 
         ImGui::SameLine();
-        const bool hasActiveMatch = noteSearchCache.activeIndex >= 0
-            && noteSearchCache.activeIndex < matchCount;
-        ImGui::BeginDisabled(!hasActiveMatch);
+        const int activeIndex = noteSearchCache.activeIndex;
+        const MarkupRenderer::PlainLine* activeLine = activeIndex >= 0 && activeIndex < matchCount
+            ? &plainPreviewCache.lines[static_cast<std::size_t>(noteSearchCache.matches[
+                static_cast<std::size_t>(activeIndex)])]
+            : nullptr;
+        ImGui::BeginDisabled(!activeLine);
         if (ImGui::SmallButton((std::string(ui_icons::Copy) + "##notepad_find_copy").c_str())) {
-            CopySearchLine(noteSearchCache.matches[
-                static_cast<std::size_t>(noteSearchCache.activeIndex)].preview);
+            CopySearchLine(activeLine->text);
         }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("%s", ui.Text(UiText::NotepadCopySearchLine));
@@ -3368,17 +3425,11 @@ struct NotepadModule::Impl {
             ImGui::SetTooltip("%s", ui.Text(UiText::Close));
         }
 
-        if (searchInputActive && ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
-            AdvanceNoteSearch(ImGui::GetIO().KeyShift ? -1 : 1);
-        }
-
-        if (activeIndex >= 0
-            && activeIndex < static_cast<int>(noteSearchCache.matches.size())) {
-            const NoteSearchMatch& match = noteSearchCache.matches[static_cast<std::size_t>(activeIndex)];
-            const std::string prefix = std::to_string(match.sourceLine + 1) + ": ";
+        if (activeLine) {
+            const std::string prefix = std::to_string(activeLine->sourceLine + 1) + ": ";
             const ImVec4 disabledColor = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
             DrawEllipsizedText(
-                prefix + match.preview,
+                prefix + activeLine->text,
                 ImGui::GetContentRegionAvail().x,
                 &disabledColor);
         }
@@ -3453,24 +3504,29 @@ struct NotepadModule::Impl {
     }
 
     void HandleKeyboardShortcuts() {
+        if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+            return;
+        }
         const ImGuiIO& io = ImGui::GetIO();
         if (io.KeyCtrl
             && ImGui::IsKeyPressed(ImGuiKey_F, false)
-            && !selectedNoteId.empty()
-            && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+            && !selectedNoteId.empty()) {
             OpenNoteSearch();
             return;
         }
-        if (noteSearchOpen
-            && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)
-            && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        if (noteSearchOpen && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
             ResetNoteSearch(true);
             return;
         }
         if (editing && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) {
-            if (SaveEditBufferIfNeeded()) {
-                editing = false;
+            if (SaveEditBufferIfNeeded(true)) {
+                CloseEditor();
             }
+            return;
+        }
+        if (editing && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+            CloseEditor();
+            return;
         }
         if (ImGui::IsAnyItemActive()) {
             return;
@@ -3486,14 +3542,6 @@ struct NotepadModule::Impl {
                 OpenRenameNoteModal(selectedNoteId);
             } else if (!selectedFolderPath.empty()) {
                 OpenRenameFolderModal(selectedFolderPath);
-            }
-        } else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-            if (editing) {
-                editing = false;
-                editDirty = false;
-                if (const NoteEntry* note = FindNote(selectedNoteId)) {
-                    editBuffer = note->text;
-                }
             }
         } else if (ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
             if (!selectedFolderPath.empty()) {
@@ -3553,7 +3601,7 @@ struct NotepadModule::Impl {
             SelectNote(note.id);
         }
         DrawFavoriteMarker(note);
-        DrawNoteContextMenu(note);
+        DrawNoteContextMenu(note, id);
         if (item.hovered && item.clipped && !ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             DrawTextTooltip(label);
         }
@@ -3590,26 +3638,33 @@ struct NotepadModule::Impl {
 
         ImGui::SetNextItemWidth(-1.0f);
         const std::string searchHint = std::string(ui_icons::Search) + " " + ui.Text(UiText::NotepadSearchHint);
-        InputTextWithHintString(
+        const bool submitted = InputTextWithHintString(
             "##notepad_search",
             searchHint.c_str(),
             allNotesSearchQuery,
-            ImGuiInputTextFlags_None,
+            ImGuiInputTextFlags_EnterReturnsTrue,
             128);
-        const bool searchInputActive = ImGui::IsItemActive();
         if (!allNotesSearchQuery.empty()
             || !allNotesSearchCache.query.empty()
             || !pendingAllNotesSearchReveal.noteId.empty()) {
             RebuildAllNotesSearch();
             ApplyPendingAllNotesSearchReveal();
         }
-        if (searchInputActive && ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
+        if (submitted) {
             AdvanceAllNotesSearch(ImGui::GetIO().KeyShift ? -1 : 1);
+            ImGui::SetKeyboardFocusHere(-1);
         }
         if (allNotesSearchQuery.empty()) {
             DrawBreadcrumbs();
         }
 
+        const bool searchResults = !allNotesSearchQuery.empty();
+        if (showingSearchResults != searchResults
+            || (!searchResults && visibleFolder != currentFolder)) {
+            ImGui::SetNextWindowScroll(ImVec2(-1.0f, 0.0f));
+            showingSearchResults = searchResults;
+            visibleFolder = currentFolder;
+        }
         if (ImGui::BeginChild("notepad_nav_list", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
             if (allNotesSearchQuery.empty()) {
                 if (DrawFavorites()) {
@@ -3621,6 +3676,10 @@ struct NotepadModule::Impl {
             }
         }
         ImGui::EndChild();
+        if (!pendingDuplicateNoteId.empty()) {
+            DuplicateNote(pendingDuplicateNoteId);
+            pendingDuplicateNoteId.clear();
+        }
     }
 
     void DrawBreadcrumbs() {
@@ -3680,27 +3739,36 @@ struct NotepadModule::Impl {
 
     void DrawCurrentFolderRows() {
         UiSettings& ui = UiSettings::Instance();
-        const std::vector<RowItem> rows = BuildRows(currentFolder);
+        const auto found = order.find(currentFolder);
+        // Navigation and drag/drop may change the model while a row is submitted.
+        const std::vector<OrderItem> rows = found == order.end()
+            ? std::vector<OrderItem>{} : found->second;
         if (rows.empty()) {
             ImGui::TextDisabled("%s", ui.Text(UiText::NotepadEmptyFolder));
         }
-        for (const RowItem& row : rows) {
-            DrawRow(row);
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(rows.size()));
+        while (clipper.Step()) {
+            for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index) {
+                DrawRow(rows[static_cast<std::size_t>(index)]);
+            }
         }
         DrawEndDropTarget();
     }
 
-    void DrawRow(const RowItem& row) {
+    void DrawRow(const OrderItem& row) {
         const bool isFolder = row.type == ItemType::Folder;
         const bool selected = isFolder ? selectedFolderPath == row.value : selectedNoteId == row.value;
         const std::string icon = isFolder ? ui_icons::Folder : ui_icons::Book;
-        const std::string label = icon + " " + row.label;
         const NoteEntry* note = isFolder ? nullptr : FindNote(row.value);
+        const std::string title = isFolder ? BaseName(row.value) : (note ? note->title : row.value);
+        const std::string label = icon + " " + title;
+        const std::string rowId = (isFolder ? "notepad_folder_" : "notepad_note_") + row.value;
         const float trailingWidth = note && note->favorite
             ? ImGui::CalcTextSize(ui_icons::Star).x + ScaleUi(12.0f)
             : 0.0f;
         const SelectableTextResult item = DrawSelectableText(
-            "notepad_row_" + row.value,
+            rowId,
             label,
             selected,
             ImGuiSelectableFlags_AllowDoubleClick,
@@ -3719,8 +3787,8 @@ struct NotepadModule::Impl {
         if (note) {
             DrawFavoriteMarker(*note);
         }
-        DrawDragSource({ row.type, row.value }, row.label);
-        DrawRowDropTarget({ row.type, row.value }, item.rowMin, item.rowMax);
+        DrawDragSource(row, title);
+        DrawRowDropTarget(row, item.rowMin, item.rowMax);
         if (isFolder) {
             const std::string popupId = "notepad_folder_popup_" + EscapeImGuiId(row.value);
             if (ImGui::BeginPopupContextItem(popupId.c_str())) {
@@ -3728,7 +3796,7 @@ struct NotepadModule::Impl {
                 ImGui::EndPopup();
             }
         } else if (note) {
-            DrawNoteContextMenu(*note);
+            DrawNoteContextMenu(*note, rowId);
         }
         if (item.hovered && item.clipped && !ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             DrawTextTooltip(label);
@@ -3759,7 +3827,7 @@ struct NotepadModule::Impl {
         const float height = std::max(1.0f, rowMax.y - rowMin.y);
         DropPlacement placement = DropPlacement::Before;
         std::string targetDirectory = currentFolder;
-        if (y > rowMin.y + height * 0.66f) {
+        if (y > rowMin.y + height * (anchor.type == ItemType::Folder ? 0.66f : 0.50f)) {
             placement = DropPlacement::After;
         } else if (anchor.type == ItemType::Folder && y > rowMin.y + height * 0.33f) {
             placement = DropPlacement::Inside;
@@ -3781,7 +3849,7 @@ struct NotepadModule::Impl {
     }
 
     void DrawEndDropTarget() {
-        ImGui::Dummy(ImVec2(-1.0f, ScaleUi(30.0f)));
+        ImGui::Dummy(ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x), ScaleUi(30.0f)));
         if (!ImGui::BeginDragDropTarget()) {
             return;
         }
@@ -3802,18 +3870,14 @@ struct NotepadModule::Impl {
         const bool sourceUnavailable = note.txtSource
             && !note.txtSource->missing
             && note.txtSource->status != notepadtxt::FileStatus::Ready;
-        return note.builtin
-            || TxtOperationPending()
-            || sourceUnavailable
+        return note.builtin || TxtOperationPending() || sourceUnavailable
             || (note.txtSource && note.txtSource->conflict);
     }
 
     void BeginEditingNote(const NoteEntry& note) {
-        if (note.builtin) {
+        if (IsNoteEditDisabled(note) || (editing && selectedNoteId == note.id)
+            || !SelectNote(note.id)) {
             return;
-        }
-        if (selectedNoteId != note.id) {
-            SelectNote(note.id);
         }
         editing = true;
         editBuffer = note.text;
@@ -3821,8 +3885,38 @@ struct NotepadModule::Impl {
         editCursor = static_cast<int>(editBuffer.size());
     }
 
-    void DrawNoteContextMenu(const NoteEntry& note) {
-        const std::string popupId = "notepad_note_popup_" + EscapeImGuiId(note.id);
+    void CloseEditor() {
+        if (editorInputId != 0 && ImGui::GetActiveID() == editorInputId) {
+            ImGui::ClearActiveID();
+        }
+        editorInputId = 0;
+        editing = false;
+        editDirty = false;
+        editBuffer.clear();
+    }
+
+    void ReloadEditorInput() {
+        std::size_t cursor = static_cast<std::size_t>(std::clamp(
+            editCursor, 0, static_cast<int>(editBuffer.size())));
+        while (cursor > 0 && cursor < editBuffer.size()
+            && (static_cast<unsigned char>(editBuffer[cursor]) & 0xc0) == 0x80) {
+            --cursor;
+        }
+        editCursor = static_cast<int>(cursor);
+        ImGuiContext* context = ImGui::GetCurrentContext();
+        if (editorInputId != 0 && context) {
+            if (context->InputTextDeactivatedState.ID == editorInputId) {
+                context->InputTextDeactivatedState.ID = 0;
+            }
+            if (ImGuiInputTextState* state = ImGui::GetInputTextState(editorInputId)) {
+                state->WantReloadUserBuf = true;
+                state->ReloadSelectionStart = state->ReloadSelectionEnd = editCursor;
+            }
+        }
+    }
+
+    void DrawNoteContextMenu(const NoteEntry& note, std::string_view rowId) {
+        const std::string popupId = "notepad_note_popup_" + EscapeImGuiId(rowId);
         if (!ImGui::BeginPopupContextItem(popupId.c_str())) {
             return;
         }
@@ -3835,7 +3929,7 @@ struct NotepadModule::Impl {
                 OpenRenameNoteModal(note.id);
             }
             if (ImGui::MenuItem(ui.Text(UiText::ActionDuplicate))) {
-                DuplicateNote(note.id);
+                pendingDuplicateNoteId = note.id;
             }
             if (ImGui::MenuItem(note.favorite ? ui.Text(UiText::NotepadUnfavorite) : ui.Text(UiText::NotepadFavorite))) {
                 if (NoteEntry* target = FindNote(note.id)) {
@@ -3933,8 +4027,13 @@ struct NotepadModule::Impl {
                     "%s",
                     ui.Format(UiText::NotepadTxtUnavailableFormat, source.error).c_str());
             }
+            if (source.writePendingRecovery && !source.operationPending) {
+                ImGui::TextWrapped("%s", ui.Text(UiText::NotepadTxtUnsavedDraft));
+            }
             if (source.conflict) {
                 ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.30f, 1.0f), "%s", ui.Text(UiText::NotepadTxtConflict));
+                ImGui::BeginDisabled(TxtOperationPending()
+                    || (!source.missing && source.status != notepadtxt::FileStatus::Ready));
                 const UiText externalChoice = source.pendingExternalMissing
                     ? UiText::NotepadTxtAcceptDelete
                     : UiText::NotepadTxtUseFile;
@@ -3955,9 +4054,7 @@ struct NotepadModule::Impl {
                     source.pendingExternalText.clear();
                     source.pendingFormat = {};
                     source.pendingVersion = {};
-                    editing = false;
-                    editDirty = false;
-                    editBuffer = note->text;
+                    CloseEditor();
                     renderedNoteCache = {};
                     QueueSave();
                     txtSync.RequestFullScan();
@@ -3979,26 +4076,30 @@ struct NotepadModule::Impl {
                     source.pendingExternalText.clear();
                     source.pendingFormat = {};
                     source.pendingVersion = {};
-                    editing = false;
-                    editDirty = false;
-                    editBuffer = note->text;
-                    if (!QueueTxtWrite(*note, note->text)) {
+                    const std::string& draft = editing && editDirty ? editBuffer : note->text;
+                    if (QueueTxtWrite(*note, draft)) {
+                        CloseEditor();
+                    } else {
                         source = previousSource;
                     }
                 }
+                ImGui::EndDisabled();
             }
         }
 
         ImGui::Separator();
+        ImGui::PushID(note->id.c_str());
         if (!editing) {
             DrawReadOnlyNote(*note, device);
         } else {
-            DrawEditor(*note, device);
+            DrawEditor(device);
         }
+        ImGui::PopID();
     }
 
     void DrawReadOnlyNote(const NoteEntry& note, IDirect3DDevice9* device) {
         UiSettings& ui = UiSettings::Instance();
+        const std::string& rendered = RenderedText(note);
         const std::string copyRawLabel = std::string(ui_icons::Copy) + " " + ui.Text(UiText::NotepadCopyRaw);
         const std::string copyRenderedLabel = std::string(ui_icons::Copy) + " " + ui.Text(UiText::NotepadCopyRendered);
         const std::string modeLabel = copyLineMode
@@ -4010,7 +4111,6 @@ struct NotepadModule::Impl {
         }
         ContinueToolbar(ButtonItemWidth(copyRenderedLabel));
         if (ImGui::Button(copyRenderedLabel.c_str())) {
-            const std::string rendered = RenderedText(note);
             ImGui::SetClipboardText(MarkupRenderer::StripMarkup(rendered).c_str());
             statusMessage = ui.Text(UiText::ToastClipboardCopied);
         }
@@ -4022,14 +4122,15 @@ struct NotepadModule::Impl {
             }
         }
         ImGui::Spacing();
-        DrawInNoteSearch(RenderedText(note));
+        DrawInNoteSearch(rendered);
         ImGui::Spacing();
-        if (ImGui::BeginChild("notepad_preview_read", ImVec2(0.0f, 0.0f), false)) {
+        const char* previewId = copyLineMode ? "notepad_copy_lines" : "notepad_preview_read";
+        if (ImGui::BeginChild(previewId, ImVec2(0.0f, 0.0f), false)) {
             const double previewBeginMs = NotepadPerfNowMs();
             if (copyLineMode) {
-                DrawCopyLines(RenderedText(note));
+                DrawCopyLines(rendered);
             } else {
-                DrawPreviewText(RenderedText(note), device);
+                DrawPreviewText(rendered, device);
             }
             lastRenderStats.readPreviewMs += NotepadPerfNowMs() - previewBeginMs;
         }
@@ -4038,27 +4139,13 @@ struct NotepadModule::Impl {
 
     void DrawCopyLines(const std::string& text) {
         const double beginMs = NotepadPerfNowMs();
-        if (!copyLinesCache.valid || copyLinesCache.source != text) {
-            copyLinesCache.source = text;
-            copyLinesCache.lines.clear();
-            std::stringstream stream{ text };
-            std::string line;
-            while (std::getline(stream, line)) {
-                std::string plain = MarkupRenderer::StripMarkupLine(line);
-                if (plain.empty()) {
-                    plain = " ";
-                }
-                copyLinesCache.lines.push_back(std::move(plain));
-            }
-            copyLinesCache.valid = true;
-        }
-
-        lastRenderStats.copyLinesTotal = static_cast<int>(copyLinesCache.lines.size());
+        const auto& lines = PlainPreviewLines(text);
+        lastRenderStats.copyLinesTotal = static_cast<int>(lines.size());
         ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(copyLinesCache.lines.size()));
+        clipper.Begin(lastRenderStats.copyLinesTotal);
         while (clipper.Step()) {
             for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index) {
-                const std::string& plain = copyLinesCache.lines[static_cast<std::size_t>(index)];
+                const std::string& plain = lines[static_cast<std::size_t>(index)].text;
                 const SelectableTextResult item = DrawSelectableText(
                     "copy_line_" + std::to_string(index),
                     plain,
@@ -4067,8 +4154,7 @@ struct NotepadModule::Impl {
                     ImVec2(0.0f, 0.0f));
                 ++lastRenderStats.copyLinesVisible;
                 if (item.pressed) {
-                    ImGui::SetClipboardText(plain == " " ? "" : plain.c_str());
-                    statusMessage = UiSettings::Instance().Text(UiText::ToastClipboardCopied);
+                    CopySearchLine(plain);
                 }
                 if (item.hovered && item.clipped) {
                     DrawTextTooltip(plain);
@@ -4078,25 +4164,21 @@ struct NotepadModule::Impl {
         lastRenderStats.copyLinesMs += NotepadPerfNowMs() - beginMs;
     }
 
-    void DrawEditor(NoteEntry& note, IDirect3DDevice9* device) {
+    void DrawEditor(IDirect3DDevice9* device) {
         UiSettings& ui = UiSettings::Instance();
         const std::string saveLabel = std::string(ui_icons::SaveDisk) + " " + ui.Text(UiText::Save);
         const std::string cancelLabel = ui.Text(UiText::Cancel);
         const std::string imageLabel = std::string(ui_icons::Image) + " " + ui.Text(UiText::NotepadInsertImage);
         const std::string iconLabel = std::string(ui_icons::Star) + " " + ui.Text(UiText::HudMarkupIcon);
         const std::string helpLabel = ui.Text(UiText::NotepadMarkupHelp);
-        const bool savePressed = ImGui::Button(saveLabel.c_str());
-        if (savePressed) {
-            editDirty = true;
-            if (SaveEditBufferIfNeeded()) {
-                editing = false;
-            }
+        if (ImGui::Button(saveLabel.c_str()) && SaveEditBufferIfNeeded(true)) {
+            CloseEditor();
+            return;
         }
         ContinueToolbar(ButtonItemWidth(cancelLabel));
         if (ImGui::Button(cancelLabel.c_str())) {
-            editing = false;
-            editDirty = false;
-            editBuffer = note.text;
+            CloseEditor();
+            return;
         }
         ContinueToolbar(ButtonItemWidth(imageLabel));
         if (ImGui::Button(imageLabel.c_str())) {
@@ -4140,10 +4222,7 @@ struct NotepadModule::Impl {
             const float editorHeight = std::max(
                 ScaleUi(80.0f),
                 std::min(std::max(ScaleUi(140.0f), avail.y * 0.48f), maxEditorHeight));
-            if (InputTextMultilineString("##notepad_edit", editBuffer, ImVec2(-1.0f, editorHeight), 0, &editCursor)) {
-                editDirty = true;
-                ++editRevision;
-            }
+            DrawEditorInput(ImVec2(-1.0f, editorHeight));
             ImGui::TextDisabled("%s", ui.Text(UiText::NotepadLivePreview));
             if (ImGui::BeginChild("notepad_preview_edit_vertical", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
                 const double previewBeginMs = NotepadPerfNowMs();
@@ -4155,10 +4234,7 @@ struct NotepadModule::Impl {
             const float editorWidth = std::max(ScaleUi(300.0f), avail.x * 0.50f);
             if (ImGui::BeginChild("notepad_edit_column", ImVec2(editorWidth, 0.0f), false)) {
                 ImGui::TextDisabled("%s", ui.Text(UiText::NotepadEditor));
-                if (InputTextMultilineString("##notepad_edit", editBuffer, ImVec2(-1.0f, -1.0f), 0, &editCursor)) {
-                    editDirty = true;
-                    ++editRevision;
-                }
+                DrawEditorInput(ImVec2(-1.0f, -1.0f));
             }
             ImGui::EndChild();
             ImGui::SameLine();
@@ -4169,6 +4245,14 @@ struct NotepadModule::Impl {
                 lastRenderStats.editPreviewMs += NotepadPerfNowMs() - previewBeginMs;
             }
             ImGui::EndChild();
+        }
+    }
+
+    void DrawEditorInput(const ImVec2& size) {
+        editorInputId = ImGui::GetID("##notepad_edit");
+        if (InputTextMultilineString("##notepad_edit", editBuffer, size, 0, &editCursor)) {
+            editDirty = true;
+            ++editRevision;
         }
     }
 
@@ -4220,11 +4304,15 @@ struct NotepadModule::Impl {
 
     void DrawPreviewText(const std::string& text, IDirect3DDevice9* device) {
         const double beginMs = NotepadPerfNowMs();
+        if (noteSearchOpen) {
+            RebuildNoteSearch(text);
+        }
         MarkupRenderer::DrawOptions options;
-        options.highlightLine = ActiveNoteSearchLine();
-        options.scrollToLine = noteSearchScrollLine;
+        options.highlightLine = ActiveNoteSearchLine(text);
+        options.scrollToLine = revealGlobalResult ? options.highlightLine : noteSearchScrollLine;
         renderer.DrawText(text, device, ImagesDirectory(), options);
         noteSearchScrollLine = -1;
+        revealGlobalResult = false;
         const MarkupRenderer::DrawStats stats = renderer.LastDrawStats();
         lastRenderStats.previewLines += stats.totalLines;
         lastRenderStats.previewDrawnLines += stats.drawnLines;
@@ -4429,7 +4517,7 @@ struct NotepadModule::Impl {
             file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         }
         if ((!bytes.empty() && file.gcount() != static_cast<std::streamsize>(bytes.size()))
-            || (bytes.empty() && file.bad())) {
+            || file.peek() != std::char_traits<char>::eof() || file.bad()) {
             statusMessage = UiSettings::Instance().Text(UiText::NotepadImportFailed);
             debuglog::WriteError("[notepad] TXT import read failed path=%ls", source->c_str());
             return;
@@ -4443,16 +4531,7 @@ struct NotepadModule::Impl {
             return;
         }
 
-        const std::string title = PathToUtf8(source->stem());
-        CreateNote(currentFolder, title.empty() ? UiSettings::Instance().Text(UiText::NotepadUntitled) : title);
-        if (NoteEntry* note = FindNote(selectedNoteId)) {
-            note->text = content;
-            note->updatedAt = UnixTimeNow();
-            editBuffer = content;
-            editDirty = false;
-            editing = false;
-            QueueSave();
-        }
+        CreateNote(currentFolder, PathToUtf8(source->stem()), std::move(content), false);
     }
 
     std::optional<fs::path> MakeUniquePath(const fs::path& directory, const fs::path& desiredName) const {
@@ -4486,7 +4565,7 @@ struct NotepadModule::Impl {
         }
         EnsureAssetDirectories();
         const std::string sanitized = SanitizeFileStem(PathToUtf8(source->stem()), "image");
-        const fs::path desiredName = fs::path(Utf8ToWide(sanitized)).replace_extension(source->extension());
+        const fs::path desiredName(Utf8ToWide(sanitized) + source->extension().wstring());
         const std::optional<fs::path> target = MakeUniquePath(ImagesDirectory(), desiredName);
         if (!target) {
             statusMessage = UiSettings::Instance().Text(UiText::NotepadImageInsertFailed);
@@ -4500,7 +4579,18 @@ struct NotepadModule::Impl {
             return;
         }
         const std::string relative = PathToUtf8(target->filename());
-        InsertTextAtCursor("#img(" + relative + ")\n");
+        const std::size_t cursor = static_cast<std::size_t>(editCursor);
+        const std::size_t lineEnd = editBuffer.find('\n', cursor);
+        std::string directive = "#img(\"" + relative + "\")\n";
+        if (lineEnd != std::string::npos) {
+            editCursor = static_cast<int>(lineEnd + 1);
+        } else {
+            editCursor = static_cast<int>(editBuffer.size());
+            if (!editBuffer.empty() && editBuffer.back() != '\n') {
+                directive.insert(directive.begin(), '\n');
+            }
+        }
+        InsertTextAtCursor(std::move(directive));
         statusMessage = UiSettings::Instance().Text(UiText::NotepadImageCopied);
     }
 
@@ -4508,6 +4598,7 @@ struct NotepadModule::Impl {
         const int safeCursor = std::clamp(editCursor, 0, static_cast<int>(editBuffer.size()));
         editBuffer.insert(static_cast<std::size_t>(safeCursor), text);
         editCursor = safeCursor + static_cast<int>(text.size());
+        ReloadEditorInput();
         editDirty = true;
         ++editRevision;
     }
@@ -4523,6 +4614,7 @@ struct NotepadModule::Impl {
             : previousBreak + 1;
         editBuffer.insert(lineStart, directive);
         editCursor = static_cast<int>(safeCursor + directive.size());
+        ReloadEditorInput();
         editDirty = true;
         ++editRevision;
     }
@@ -4537,14 +4629,24 @@ struct NotepadModule::Impl {
             statusMessage = UiSettings::Instance().Text(UiText::NotepadExportFailed);
             return;
         }
-        std::ofstream file(*target, std::ios::binary | std::ios::trunc);
-        if (!file) {
+        const HANDLE file = CreateFileW(target->c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            const DWORD error = GetLastError();
             statusMessage = UiSettings::Instance().Text(UiText::NotepadExportFailed);
+            debuglog::WriteError("[notepad] export create failed path=%ls error=%lu", target->c_str(), error);
             return;
         }
-        file.write(note.text.data(), static_cast<std::streamsize>(note.text.size()));
-        if (!file) {
+        const std::string& text = editing && selectedNoteId == note.id ? editBuffer : note.text;
+        DWORD written = 0;
+        const bool wroteAll = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr)
+            && written == text.size() && FlushFileBuffers(file);
+        const DWORD error = wroteAll ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(file);
+        if (!wroteAll) {
+            DeleteFileW(target->c_str());
             statusMessage = UiSettings::Instance().Text(UiText::NotepadExportFailed);
+            debuglog::WriteError("[notepad] export write failed path=%ls error=%lu", target->c_str(), error);
             return;
         }
         statusMessage = UiSettings::Instance().Format(UiText::NotepadExportSuccessFormat, PathToUtf8(target->filename()).c_str());

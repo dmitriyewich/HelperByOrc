@@ -8,6 +8,13 @@ void BinderModule::Impl::DrawCategoryTabs() {
         int offset = 0;
     };
     std::optional<PendingCategoryMove> pendingMove;
+    struct PendingCategoryDrop {
+        std::string categoryId;
+        int bindIndex;
+    };
+    std::optional<PendingCategoryDrop> pendingDrop;
+    const std::string requestedCategoryId = categoryTabSelectionTargetId;
+    const bool dragging = ActiveExplorerDragPayload() != nullptr;
 
     const std::string tabBarId = "##binder_category_tabs_" + std::to_string(categoryTabOrderRevision);
     if (!ImGui::BeginTabBar(tabBarId.c_str(), ImGuiTabBarFlags_FittingPolicyScroll)) {
@@ -17,51 +24,39 @@ void BinderModule::Impl::DrawCategoryTabs() {
     for (std::size_t i = 0; i < categories.size(); ++i) {
         BinderCategory& category = categories[i];
         const std::string categoryId = category.id;
-        const bool active = category.id == activeCategoryId;
-        const ImGuiTabItemFlags flags = categoryTabSelectionTargetId == category.id
-            ? ImGuiTabItemFlags_SetSelected
-            : 0;
-        const std::string label = category.name + "##binder_category_" + category.id;
+        ImGuiTabItemFlags flags = ImGuiTabItemFlags_NoPushId;
+        if (requestedCategoryId == categoryId || (dragging && activeCategoryId == categoryId)) {
+            flags |= ImGuiTabItemFlags_SetSelected;
+        }
+        const std::string label = category.name + "###binder_category_" + categoryId;
         const bool tabOpen = ImGui::BeginTabItem(label.c_str(), nullptr, flags);
-        if (tabOpen) {
-            if (!active) {
-                SelectCategory(category.id);
-            }
-            if (categoryTabSelectionTargetId == category.id) {
-                categoryTabSelectionTargetId.clear();
-            }
+        if (tabOpen && (!dragging || activeCategoryId == categoryId)
+            && (requestedCategoryId.empty() || requestedCategoryId == categoryId)) {
+            SelectCategory(categoryId);
+            categoryTabSelectionTargetId.clear();
         }
 
         if (ImGui::BeginDragDropTarget()) {
-            bool accepted = false;
             if (const ImGuiPayload* payload =
-                    ImGui::AcceptDragDropPayload(kBindDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
+                    ImGui::AcceptDragDropPayload(kBindDragPayload)) {
                 if (payload->Data != nullptr && payload->DataSize == sizeof(int)) {
-                    accepted = true;
-                    if (payload->IsDelivery()) {
-                        const int hotkeyIndex = *static_cast<const int*>(payload->Data);
-                        MoveBindToCategoryRoot(hotkeyIndex, categoryId, "category_tab_drop");
-                    }
+                    pendingDrop = PendingCategoryDrop{ categoryId, *static_cast<const int*>(payload->Data) };
                 }
             }
-            if (const ImGuiPayload* payload =
-                    ImGui::AcceptDragDropPayload(kFolderDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
-                if (payload->Data != nullptr && payload->DataSize == sizeof(int)) {
-                    accepted = true;
-                    if (payload->IsDelivery()) {
-                        const int folderId = *static_cast<const int*>(payload->Data);
-                        MoveFolderToCategoryRoot(folderId, categoryId, "category_tab_drop");
-                    }
+            int folderId = 0;
+            if (TryGetExplorerFolderDragId(ActiveExplorerDragPayload(), folderId)) {
+                bool noop = false;
+                if (categoryId != activeCategoryId
+                    || (CanMoveFolderToExplorerDirectory(folderId, nullptr, static_cast<int>(ActiveRootItems().size()), &noop) && !noop)) {
+                    folderDropTarget_ = FolderDropTarget{ nullptr, 0, "category_tab_drop", categoryId };
+                    ImGui::SetTooltip("%s", category.name.c_str());
                 }
-            }
-            if (accepted) {
-                ImGui::SetTooltip("%s", category.name.c_str());
             }
             ImGui::EndDragDropTarget();
         }
 
         const std::string contextId = "##binder_category_context_" + categoryId;
-        if (ImGui::BeginPopupContextItem(contextId.c_str())) {
+        if (!dragging && ImGui::BeginPopupContextItem(contextId.c_str())) {
             if (ImGui::MenuItem(ui.Text(UiText::FolderRename))) {
                 BeginRenameCategory(categoryId);
             }
@@ -135,6 +130,9 @@ void BinderModule::Impl::DrawCategoryTabs() {
     }
 
     ImGui::EndTabBar();
+    if (pendingDrop) {
+        MoveBindToCategoryRoot(pendingDrop->bindIndex, pendingDrop->categoryId, "category_tab_drop");
+    }
     if (pendingMove) {
         MoveCategoryByOffset(pendingMove->categoryId, pendingMove->offset);
     }
@@ -143,7 +141,7 @@ void BinderModule::Impl::DrawCategoryTabs() {
 void BinderModule::Impl::DrawCategoryPopups() {
     UiSettings& ui = UiSettings::Instance();
 
-    if (categoryConditionsPopupPending) {
+    if (!categoryConditionsTargetId.empty()) {
         BinderCategory* category = FindCategoryById(categoryConditionsTargetId);
         if (category) {
             if (DrawConditionFlagsPopup(
@@ -230,12 +228,15 @@ void BinderModule::Impl::DrawCategoryPopups() {
                     continue;
                 }
                 const bool selected = target.id == categoryDeleteMoveTargetId;
-                if (ImGui::Selectable(target.name.c_str(), selected)) {
+                ImGui::PushID(target.id.c_str());
+                const std::string label = target.name + "###move_contents";
+                if (ImGui::Selectable(label.c_str(), selected)) {
                     categoryDeleteMoveTargetId = target.id;
                 }
                 if (selected) {
                     ImGui::SetItemDefaultFocus();
                 }
+                ImGui::PopID();
             }
             ImGui::EndCombo();
         }
@@ -258,6 +259,112 @@ void BinderModule::Impl::DrawCategoryPopups() {
         }
         ImGui::EndPopup();
     }
+}
+
+void BinderModule::Impl::DeleteFolderFromList(FolderNode* folder, const bool keepContents) {
+    if (keepContents) {
+        NormalizeExplorerOrders();
+    }
+    FolderNode* parent = folder->parent;
+    auto& siblings = parent ? parent->children : ActiveFolders();
+    const std::vector<std::string> removedPath = BuildFolderPath(folder);
+    const ExplorerItem removedItem{ ExplorerItemKind::Folder, folder->name };
+    const std::vector<ExplorerItem> beforeItems = ItemsForFolder(parent);
+    const auto willDelete = [folder, keepContents](const FolderNode* node) {
+        return keepContents ? node == folder : IsUnderOrEqual(folder, node);
+    };
+    const bool currentRemoved = willDelete(currentFolder);
+    const bool selectionRemoved = willDelete(selectedFolder);
+    if (willDelete(folderConditionsTarget)) {
+        folderConditionsTarget = nullptr;
+        folderConditionsPopupPending = false;
+    }
+    if (willDelete(folderIconTarget)) {
+        folderIconTarget = nullptr;
+        folderIconPopupPending = false;
+    }
+    if (willDelete(folderInlineEdit.target) || willDelete(folderInlineEdit.parent)) {
+        CancelInlineFolderEdit();
+    }
+    if (folderMoveUndo_
+        && (willDelete(FindFolderByIdR(ActiveFolders(), folderMoveUndo_->nodeId))
+            || willDelete(FindFolderByIdR(ActiveFolders(), folderMoveUndo_->oldListParentId)))) {
+        folderMoveUndo_.reset();
+    }
+
+    auto& history = ActiveNavigationBackStack();
+    RemoveFolderFromParentOrder(folder);
+    if (keepContents) {
+        std::unordered_map<std::string, std::string> promotedNames;
+        promotedNames.reserve(folder->children.size());
+        siblings.reserve(siblings.size() + folder->children.size());
+        for (auto& child : folder->children) {
+            if (!child) {
+                continue;
+            }
+            const std::string oldName = child->name;
+            for (int suffix = 2; !FolderNameUnique(siblings, child->name, folder); ++suffix) {
+                child->name = oldName + " " + std::to_string(suffix);
+            }
+            promotedNames.try_emplace(oldName, child->name);
+            child->parent = parent;
+            siblings.push_back(std::move(child));
+        }
+
+        // Match the original path once, including when a promoted child takes the removed folder's name.
+        const auto remapPromotedPath = [&](std::vector<std::string>& path) {
+            if (!PathStartsWith(path, removedPath)) {
+                return;
+            }
+            const std::size_t childIndex = removedPath.size();
+            if (path.size() > childIndex) {
+                const auto child = promotedNames.find(path[childIndex]);
+                if (child == promotedNames.end()) {
+                    return;
+                }
+                path[childIndex] = child->second;
+            }
+            path.erase(path.begin() + (childIndex - 1));
+        };
+        const std::string& categoryId = ActiveCategory().id;
+        for (HotkeyEntry& hotkey : hotkeys) {
+            if (hotkey.categoryId == categoryId) {
+                remapPromotedPath(hotkey.folderPath);
+            }
+        }
+        for (auto& path : history) {
+            remapPromotedPath(path);
+        }
+
+        auto& parentItems = ItemsForFolder(parent);
+        parentItems.reserve(parentItems.size() + folder->items.size());
+        for (ExplorerItem& item : folder->items) {
+            if (item.kind == ExplorerItemKind::Folder) {
+                const auto child = promotedNames.find(item.key);
+                if (child == promotedNames.end()) {
+                    continue;
+                }
+                item.key = child->second;
+            }
+            parentItems.push_back(std::move(item));
+        }
+    } else {
+        DeleteHotkeysFromFolderPath(removedPath);
+        std::erase_if(history, [&](const auto& path) { return PathStartsWith(path, removedPath); });
+    }
+
+    if (currentRemoved) {
+        currentFolder = parent;
+    }
+    if (selectionRemoved) {
+        ClearExplorerSelection();
+    }
+    std::erase_if(siblings, [folder](const auto& item) { return item.get() == folder; });
+    if ((currentRemoved || selectionRemoved) && currentFolder == parent) {
+        SelectExplorerNeighborAfterRemoval(parent, removedItem, beforeItems);
+    }
+    debuglog::WriteInfo("[binder] folder deleted path=%s keepContents=%d", JoinPath(removedPath).c_str(), keepContents ? 1 : 0);
+    SaveConfig();
 }
 
 void BinderModule::Impl::DrawFolderPopups() {
@@ -299,139 +406,32 @@ void BinderModule::Impl::DrawFolderPopups() {
         ImGui::OpenPopup("##binder_folder_delete");
         folderDeletePopupPending = false;
     }
-    if (ImGui::BeginPopupModal("##binder_folder_delete", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextWrapped("%s", UiSettings::Instance().Text(UiText::DeleteFolderMoveBindsQuestion));
-        if (folderDeleteTarget) {
-            ImGui::TextDisabled("%s", folderDeleteTarget->name.c_str());
-        }
-        auto removeFolderNode = [&]() {
-            auto& siblings = folderDeleteTarget->parent ? folderDeleteTarget->parent->children : ActiveFolders();
-            siblings.erase(
-                std::remove_if(siblings.begin(), siblings.end(), [&](const std::unique_ptr<FolderNode>& item) {
-                    return item.get() == folderDeleteTarget;
-                }),
-                siblings.end());
-        };
-        auto finishFolderDelete = [&](FolderNode* fallbackFolder, const std::vector<std::string>& removedPath) {
-            const auto selectedPath = selectedFolder ? BuildFolderPath(selectedFolder) : std::vector<std::string>{};
-            const auto currentPath = CurrentFolderPath();
-            FolderNode* removedParent = folderDeleteTarget ? folderDeleteTarget->parent : nullptr;
-            const ExplorerItem removedItem{
-                ExplorerItemKind::Folder,
-                folderDeleteTarget ? folderDeleteTarget->name : std::string{},
-            };
-            const std::vector<ExplorerItem> beforeItems = ItemsForFolder(removedParent);
-            const bool currentWasInRemovedTree =
-                (!currentPath.empty() && PathStartsWith(currentPath, removedPath)) || currentFolder == folderDeleteTarget;
-            const bool selectionWasInRemovedTree =
-                (!selectedPath.empty() && PathStartsWith(selectedPath, removedPath)) || selectedFolder == folderDeleteTarget;
-            if (folderConditionsTarget && IsUnderOrEqual(folderDeleteTarget, folderConditionsTarget)) {
-                folderConditionsTarget = nullptr;
-                folderConditionsPopupPending = false;
-            }
-            if (folderIconTarget && IsUnderOrEqual(folderDeleteTarget, folderIconTarget)) {
-                folderIconTarget = nullptr;
-                folderIconPopupPending = false;
-            }
-            if ((folderInlineEdit.target && IsUnderOrEqual(folderDeleteTarget, folderInlineEdit.target))
-                || (folderInlineEdit.parent && IsUnderOrEqual(folderDeleteTarget, folderInlineEdit.parent))) {
-                CancelInlineFolderEdit();
-            }
-            RemoveFolderFromParentOrder(folderDeleteTarget);
-            removeFolderNode();
-            if (currentWasInRemovedTree) {
-                currentFolder = fallbackFolder;
-            }
-            folderDeleteTarget = nullptr;
-            SaveConfig();
-            if ((currentWasInRemovedTree || selectionWasInRemovedTree) && currentFolder == removedParent) {
-                SelectExplorerNeighborAfterRemoval(removedParent, removedItem, beforeItems);
-            } else if (selectionWasInRemovedTree) {
-                ClearExplorerSelection();
-            }
-            ImGui::CloseCurrentPopup();
-        };
-
-        if (ImGui::Button(UiSettings::Instance().Text(UiText::Cancel))) {
-            folderDeleteTarget = nullptr;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SetItemDefaultFocus();
-        ImGui::SameLine();
-        if (ImGui::Button(UiSettings::Instance().Text(UiText::DeleteFolderMoveContentsHere))) {
-            if (CanDeleteFolder(folderDeleteTarget)) {
-                NormalizeExplorerOrders();
-                FolderNode* fallbackFolder = folderDeleteTarget->parent;
-                const std::vector<std::string> removedPath = BuildFolderPath(folderDeleteTarget);
-                const std::vector<std::string> targetPath = FolderPathForDirectory(fallbackFolder);
-                auto& targetChildren = fallbackFolder ? fallbackFolder->children : ActiveFolders();
-
-                const std::vector<ExplorerItem> oldItems = folderDeleteTarget->items;
-                for (const ExplorerItem& item : oldItems) {
-                    if (item.kind == ExplorerItemKind::Bind) {
-                        const int index = FindHotkeyIndexByOrderId(item.key);
-                        if (index >= 0
-                            && hotkeys[static_cast<std::size_t>(index)].categoryId == ActiveCategory().id
-                            && hotkeys[static_cast<std::size_t>(index)].folderPath == removedPath) {
-                            RemoveBindFromExplorerOrders(item.key);
-                            hotkeys[static_cast<std::size_t>(index)].folderPath = targetPath;
-                            AppendExplorerItemIfMissing(fallbackFolder, ExplorerItem{ ExplorerItemKind::Bind, item.key });
-                        }
-                        continue;
-                    }
-
-                    auto childIt = std::find_if(
-                        folderDeleteTarget->children.begin(),
-                        folderDeleteTarget->children.end(),
-                        [&](const std::unique_ptr<FolderNode>& child) {
-                            return child && child->name == item.key;
-                        });
-                    if (childIt == folderDeleteTarget->children.end()) {
-                        continue;
-                    }
-
-                    FolderNode* child = childIt->get();
-                    const std::vector<std::string> oldChildPath = BuildFolderPath(child);
-                    const std::string baseName = child->name;
-                    std::string newName = baseName;
-                    for (int suffix = 2; !FolderNameUnique(targetChildren, newName, folderDeleteTarget); ++suffix) {
-                        newName = baseName + " " + std::to_string(suffix);
-                    }
-                    child->name = newName;
-                    child->parent = fallbackFolder;
-                    const std::vector<std::string> newChildPath = targetPath;
-                    std::vector<std::string> fullNewChildPath = newChildPath;
-                    fullNewChildPath.push_back(newName);
-                    RemapHotkeysFolderPrefix(oldChildPath, fullNewChildPath);
-
-                    std::unique_ptr<FolderNode> extracted = std::move(*childIt);
-                    folderDeleteTarget->children.erase(childIt);
-                    targetChildren.push_back(std::move(extracted));
-                    AppendExplorerItemIfMissing(fallbackFolder, ExplorerItem{ ExplorerItemKind::Folder, newName });
-                }
-
-                for (HotkeyEntry& hotkey : hotkeys) {
-                    if (hotkey.categoryId == ActiveCategory().id && hotkey.folderPath == removedPath) {
-                        RemoveBindFromExplorerOrders(hotkey.orderId);
-                        hotkey.folderPath = targetPath;
-                        AppendExplorerItemIfMissing(fallbackFolder, ExplorerItem{ ExplorerItemKind::Bind, hotkey.orderId });
-                    }
-                }
-
-                finishFolderDelete(fallbackFolder, removedPath);
-            }
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(UiSettings::Instance().Text(UiText::DeleteFolderAll))) {
-            if (folderDeleteTarget && CanDeleteFolder(folderDeleteTarget)) {
-                FolderNode* fallbackFolder = folderDeleteTarget->parent;
-                const auto removedPath = BuildFolderPath(folderDeleteTarget);
-                DeleteHotkeysFromFolderPath(removedPath);
-                finishFolderDelete(fallbackFolder, removedPath);
-            }
-        }
-        ImGui::EndPopup();
+    if (!ImGui::BeginPopupModal("##binder_folder_delete", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        return;
     }
+    if (!CanDeleteFolder(folderDeleteTarget)) {
+        folderDeleteTarget = nullptr;
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    ImGui::TextWrapped("%s", ui.Text(UiText::DeleteFolderMoveBindsQuestion));
+    ImGui::TextDisabled("%s", folderDeleteTarget->name.c_str());
+    const bool cancel = ImGui::Button(ui.Text(UiText::Cancel));
+    ImGui::SetItemDefaultFocus();
+    ImGui::SameLine();
+    const bool keepContents = ImGui::Button(ui.Text(UiText::DeleteFolderMoveContentsHere));
+    ImGui::SameLine();
+    const bool deleteAll = ImGui::Button(ui.Text(UiText::DeleteFolderAll));
+    if (keepContents || deleteAll) {
+        DeleteFolderFromList(folderDeleteTarget, keepContents);
+    }
+    if (cancel || keepContents || deleteAll) {
+        folderDeleteTarget = nullptr;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 void BinderModule::Impl::DrawBindDeletePopup() {
@@ -506,7 +506,9 @@ void BinderModule::Impl::DrawMoveBindPopup() {
     ImGui::TextDisabled("%s", ui.Format(UiText::BindListEntryFormat, hotkey->number, BuildBindDisplayLabel(*hotkey).c_str()).c_str());
     ImGui::Spacing();
 
-    const auto drawFolderNode = [&](auto&& self, const BinderCategory& category, FolderNode& folder) -> void {
+    const BinderCategory* targetCategory = nullptr;
+    const FolderNode* targetFolder = nullptr;
+    const auto drawFolderNode = [&](auto&& self, const BinderCategory& category, const FolderNode& folder) -> void {
         ImGui::PushID(folder.id);
 
         ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick;
@@ -517,15 +519,12 @@ void BinderModule::Impl::DrawMoveBindPopup() {
         const std::string folderLabel = FormatFolderLabel(folder.name);
         const bool opened = ImGui::TreeNodeEx("##move_folder_node", flags, "%s", folderLabel.c_str());
         if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
-            const std::vector<std::string> targetPath = BuildFolderPath(&folder);
-            SelectCategory(category.id);
-            MoveBindToFolderPath(moveBindTarget, targetPath, "move_popup");
-            moveBindTarget = -1;
-            ImGui::CloseCurrentPopup();
+            targetCategory = &category;
+            targetFolder = &folder;
         }
 
-        if (opened && !folder.children.empty()) {
-            for (auto& child : folder.children) {
+        if (opened && !(flags & ImGuiTreeNodeFlags_NoTreePushOnOpen)) {
+            for (const auto& child : folder.children) {
                 if (child) {
                     self(self, category, *child);
                 }
@@ -539,29 +538,17 @@ void BinderModule::Impl::DrawMoveBindPopup() {
     if (ImGui::BeginChild("##binder_move_bind_folders", ScaleUi(360.0f, 240.0f), ImGuiChildFlags_Borders)) {
         for (const BinderCategory& category : categories) {
             ImGui::PushID(category.id.c_str());
-            ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow;
             const std::string categoryLabel = std::string(ui_icons::Folder) + " " + category.name;
-            const bool opened = ImGui::TreeNodeEx("##move_bind_category", flags, "%s", categoryLabel.c_str());
-            if (ImGui::BeginPopupContextItem("##move_bind_category_context")) {
-                ImGui::TextDisabled("%s", category.name.c_str());
-                ImGui::EndPopup();
-            }
-            if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
-                SelectCategory(category.id);
-                MoveBindToFolderPath(moveBindTarget, {}, "move_popup");
-                moveBindTarget = -1;
-                ImGui::CloseCurrentPopup();
-            }
+            const bool opened = ImGui::TreeNodeEx(
+                "##move_bind_category", ImGuiTreeNodeFlags_DefaultOpen, "%s", categoryLabel.c_str());
             if (opened) {
-                const std::string rootLabel = std::string(ui_icons::Folder) + " " + ui.Text(UiText::BinderRootName) + "##move_bind_root";
+                const std::string rootLabel = std::string(ui_icons::Folder) + " " + ui.Text(UiText::BinderNoFolder) + "##move_bind_root";
                 const bool rootSelected = hotkey->categoryId == category.id && hotkey->folderPath.empty();
                 if (ImGui::Selectable(rootLabel.c_str(), rootSelected, ImGuiSelectableFlags_SpanAvailWidth)) {
-                    SelectCategory(category.id);
-                    MoveBindToFolderPath(moveBindTarget, {}, "move_popup");
-                    moveBindTarget = -1;
-                    ImGui::CloseCurrentPopup();
+                    targetCategory = &category;
+                    targetFolder = nullptr;
                 }
-                for (auto& folder : category.folders) {
+                for (const auto& folder : category.folders) {
                     if (folder) {
                         drawFolderNode(drawFolderNode, category, *folder);
                     }
@@ -572,6 +559,16 @@ void BinderModule::Impl::DrawMoveBindPopup() {
         }
     }
     ImGui::EndChild();
+
+    if (targetCategory) {
+        const auto targetPath = FolderPathForDirectory(targetFolder);
+        SelectCategory(targetCategory->id);
+        MoveBindToFolderPath(moveBindTarget, targetPath, "move_popup");
+        moveBindTarget = -1;
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
 
     ImGui::Separator();
     if (ImGui::Button(ui.Text(UiText::Cancel))) {
@@ -610,34 +607,9 @@ void BinderModule::Impl::DrawMoveFolderPopup() {
     ImGui::TextDisabled("%s", movingLabel.c_str());
     ImGui::Spacing();
 
-    bool folderMoveCompleted = false;
-    const auto moveTo = [&](const BinderCategory& category, const std::vector<std::string>& targetPath) {
-        if (MoveFolderToCategoryDirectory(moveFolderTarget, category.id, targetPath, "move_folder_popup")) {
-            moveFolderTarget = -1;
-            folderMoveCompleted = true;
-            ImGui::CloseCurrentPopup();
-            return true;
-        }
-
-        if (category.id != activeCategoryIdAtOpen) {
-            Notify(
-                NotificationGroup::Validation,
-                NotificationSeverity::Error,
-                UiSettings::Instance().Text(UiText::ToastFolderMoveInvalid),
-                2200.0);
-        }
-        return false;
-    };
-
-    const auto isBlockedTarget = [&](const BinderCategory& category, const FolderNode& folder) {
-        return category.id == activeCategoryIdAtOpen && IsUnderOrEqual(moving, &folder);
-    };
-
-    const auto drawFolderNode = [&](auto&& self, const BinderCategory& category, FolderNode& folder) -> void {
-        if (folderMoveCompleted) {
-            return;
-        }
-
+    const BinderCategory* targetCategory = nullptr;
+    const FolderNode* targetFolder = nullptr;
+    const auto drawFolderNode = [&](auto&& self, const BinderCategory& category, const FolderNode& folder) -> void {
         ImGui::PushID(folder.id);
 
         ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick;
@@ -645,7 +617,7 @@ void BinderModule::Impl::DrawMoveFolderPopup() {
             flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
         }
 
-        const bool blocked = isBlockedTarget(category, folder);
+        const bool blocked = category.id == activeCategoryIdAtOpen && IsUnderOrEqual(moving, &folder);
         if (blocked) {
             ImGui::BeginDisabled();
         }
@@ -655,13 +627,13 @@ void BinderModule::Impl::DrawMoveFolderPopup() {
         if (blocked) {
             ImGui::EndDisabled();
         }
-        if (clicked && !blocked && moveTo(category, BuildFolderPath(&folder))) {
-            ImGui::PopID();
-            return;
+        if (clicked && !blocked) {
+            targetCategory = &category;
+            targetFolder = &folder;
         }
 
-        if (opened && !folder.children.empty() && !folderMoveCompleted) {
-            for (auto& child : folder.children) {
+        if (opened && !(flags & ImGuiTreeNodeFlags_NoTreePushOnOpen)) {
+            for (const auto& child : folder.children) {
                 if (child) {
                     self(self, category, *child);
                 }
@@ -673,26 +645,18 @@ void BinderModule::Impl::DrawMoveFolderPopup() {
     };
 
     if (ImGui::BeginChild("##binder_move_folder_targets", ScaleUi(360.0f, 240.0f), ImGuiChildFlags_Borders)) {
-        for (BinderCategory& category : categories) {
-            if (folderMoveCompleted) {
-                break;
-            }
+        for (const BinderCategory& category : categories) {
             ImGui::PushID(category.id.c_str());
-            ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow;
             const std::string categoryLabel = std::string(ui_icons::Folder) + " " + category.name;
-            const bool opened = ImGui::TreeNodeEx("##move_folder_category", flags, "%s", categoryLabel.c_str());
+            const bool opened = ImGui::TreeNodeEx(
+                "##move_folder_category", ImGuiTreeNodeFlags_DefaultOpen, "%s", categoryLabel.c_str());
             if (opened) {
                 const std::string rootLabel = std::string(ui_icons::Folder) + " " + ui.Text(UiText::BinderRootName) + "##move_folder_root";
-                if (ImGui::Selectable(rootLabel.c_str(), false, ImGuiSelectableFlags_SpanAvailWidth)
-                    && moveTo(category, std::vector<std::string>{})) {
-                    ImGui::TreePop();
-                    ImGui::PopID();
-                    break;
+                if (ImGui::Selectable(rootLabel.c_str(), false, ImGuiSelectableFlags_SpanAvailWidth)) {
+                    targetCategory = &category;
+                    targetFolder = nullptr;
                 }
-                for (auto& folder : category.folders) {
-                    if (folderMoveCompleted) {
-                        break;
-                    }
+                for (const auto& folder : category.folders) {
                     if (folder) {
                         drawFolderNode(drawFolderNode, category, *folder);
                     }
@@ -704,9 +668,17 @@ void BinderModule::Impl::DrawMoveFolderPopup() {
     }
     ImGui::EndChild();
 
-    if (folderMoveCompleted) {
-        ImGui::EndPopup();
-        return;
+    if (targetCategory) {
+        const auto targetPath = FolderPathForDirectory(targetFolder);
+        if (MoveFolderToCategoryDirectory(moveFolderTarget, targetCategory->id, targetPath, "move_folder_popup")) {
+            moveFolderTarget = -1;
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
+        if (targetCategory->id != activeCategoryIdAtOpen) {
+            Notify(NotificationGroup::Validation, NotificationSeverity::Error, ui.Text(UiText::ToastFolderMoveInvalid), 2200.0);
+        }
     }
 
     ImGui::Separator();
@@ -980,6 +952,29 @@ void BinderModule::Impl::DrawBinderSettingsSection(bool includeHeader) {
     }
 }
 
+void BinderModule::Impl::ApplyFolderDrop() {
+    if (!folderDropTarget_ || !gameInputForeground_ || !ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+        return;
+    }
+    const ImGuiPayload* payload = ActiveExplorerDragPayload();
+    int folderId = 0;
+    if (!TryGetExplorerFolderDragId(payload, folderId)) {
+        return;
+    }
+    const FolderDropTarget target = std::move(*folderDropTarget_);
+    folderDropTarget_.reset();
+    if (!target.categoryId.empty()) {
+        MoveFolderToCategoryRoot(folderId, target.categoryId, target.source);
+    } else if (StartsWith(target.source, "explorer_two_pane")) {
+        DropExplorerPayloadToTwoPaneDirectory(payload, target.folder, target.insertIndex, target.source);
+    } else if (StartsWith(target.source, "explorer_breadcrumb") || StartsWith(target.source, "explorer_search")) {
+        DropExplorerPayloadToDirectory(payload, target.folder, target.source);
+    } else {
+        MoveFolderToExplorerDirectory(folderId, target.folder, target.insertIndex, target.source, true);
+    }
+    ImGui::ClearDragDrop();
+}
+
 void BinderModule::Impl::DrawMainTab() {
     EnsureInitialized();
 
@@ -992,6 +987,7 @@ void BinderModule::Impl::DrawMainTab() {
         return;
     }
 
+    folderDropTarget_.reset();
     ImGui::SeparatorText(UiSettings::Instance().Text(UiText::BinderSectionTitle));
     DrawCategoryTabs();
     if (bindListStyle == BindListStyle::TwoPane) {
@@ -999,6 +995,7 @@ void BinderModule::Impl::DrawMainTab() {
     } else {
         DrawExplorerPane();
     }
+    ApplyFolderDrop();
 
     DrawCategoryPopups();
     DrawFolderPopups();

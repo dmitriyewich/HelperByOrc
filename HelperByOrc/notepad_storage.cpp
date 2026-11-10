@@ -8,10 +8,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <fstream>
-#include <iterator>
 #include <mutex>
 #include <optional>
 #include <system_error>
@@ -57,10 +57,9 @@ std::optional<jsonutil::JsonObject> ReadState(
         return std::nullopt;
     }
 
-    persisted.assign(
-        std::istreambuf_iterator<char>(file),
-        std::istreambuf_iterator<char>());
-    if (file.bad()) {
+    persisted.resize(static_cast<std::size_t>(size));
+    if (!file.read(persisted.data(), static_cast<std::streamsize>(persisted.size()))
+        || file.peek() != std::char_traits<char>::eof() || file.bad()) {
         error = ERROR_READ_FAULT;
         message = "state file could not be read";
         return std::nullopt;
@@ -74,10 +73,24 @@ std::optional<jsonutil::JsonObject> ReadState(
         message = parseError.empty() ? "state file is not a JSON object" : parseError;
         return std::nullopt;
     }
+    const auto schema = object->find("schema_version");
+    if (schema != object->end()) {
+        const double* version = schema->second.TryNumber();
+        if (!version || !std::isfinite(*version) || *version < 0 || std::trunc(*version) != *version) {
+            error = ERROR_INVALID_DATA;
+            message = "state file has an invalid schema version";
+            return std::nullopt;
+        }
+        if (*version > kSchemaVersion) {
+            error = ERROR_REVISION_MISMATCH;
+            message = "state file uses a newer schema version";
+            return std::nullopt;
+        }
+    }
     return *object;
 }
 
-bool WriteTextAtomically(const fs::path& path, std::string_view text, unsigned long& error) {
+bool WriteTextAtomically(const fs::path& path, std::string_view text, bool replace, unsigned long& error) {
     error = ERROR_SUCCESS;
     std::error_code directoryError;
     fs::create_directories(path.parent_path(), directoryError);
@@ -92,30 +105,30 @@ bool WriteTextAtomically(const fs::path& path, std::string_view text, unsigned l
             + std::to_wstring(GetCurrentProcessId())
             + L"."
             + std::to_wstring(GetTickCount64()));
-    {
-        std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-        if (!file) {
-            error = ERROR_OPEN_FAILED;
-            return false;
-        }
-        file.write(text.data(), static_cast<std::streamsize>(text.size()));
-        file.flush();
-        if (!file) {
-            error = ERROR_WRITE_FAULT;
-            file.close();
-            std::error_code removeError;
-            fs::remove(temporary, removeError);
-            return false;
-        }
+    const HANDLE file = CreateFileW(
+        temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        return false;
     }
+    DWORD written = 0;
+    if (!WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr)) {
+        error = GetLastError();
+    } else if (written != text.size()) {
+        error = ERROR_WRITE_FAULT;
+    } else if (!FlushFileBuffers(file)) {
+        error = GetLastError();
+    }
+    CloseHandle(file);
 
-    if (!MoveFileExW(
+    if (error == ERROR_SUCCESS && !MoveFileExW(
             temporary.c_str(),
             path.c_str(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0))) {
         error = GetLastError();
-        std::error_code removeError;
-        fs::remove(temporary, removeError);
+    }
+    if (error != ERROR_SUCCESS) {
+        DeleteFileW(temporary.c_str());
         return false;
     }
     return true;
@@ -195,39 +208,34 @@ bool CopyLegacyTree(
 
     std::vector<fs::path> createdFiles;
     std::error_code iteratorError;
-    fs::recursive_directory_iterator iterator(
-        source,
-        fs::directory_options::skip_permission_denied,
-        iteratorError);
+    fs::recursive_directory_iterator iterator(source, iteratorError);
     const fs::recursive_directory_iterator end;
     while (iterator != end && !iteratorError) {
         const fs::directory_entry& entry = *iterator;
         if (IsReparsePoint(entry.path())) {
-            if (entry.is_directory(iteratorError)) {
-                iterator.disable_recursion_pending();
-            }
+            iterator.disable_recursion_pending();
             iterator.increment(iteratorError);
             continue;
         }
 
-        std::error_code relativeError;
-        const fs::path relative = fs::relative(entry.path(), source, relativeError);
-        if (relativeError || relative.empty()) {
-            error = static_cast<unsigned long>(
-                relativeError ? relativeError.value() : ERROR_INVALID_NAME);
-            message = "legacy relative path could not be resolved";
+        const fs::path relative = entry.path().lexically_relative(source);
+        const fs::path destination = target / relative;
+        if (!relative.has_parent_path()
+            && (notepadbuiltin::IsInstructionSource(relative.wstring())
+                || CompareStringOrdinal(relative.c_str(), -1, kStateFileName, -1, TRUE) == CSTR_EQUAL)) {
+            iterator.disable_recursion_pending();
+            iterator.increment(iteratorError);
+            continue;
+        }
+        if (IsReparsePoint(destination)) {
+            error = ERROR_REPARSE_TAG_INVALID;
+            message = "legacy destination is redirected";
             break;
         }
-        const fs::path destination = target / relative;
         std::error_code operationError;
         if (entry.is_directory(operationError)) {
             fs::create_directories(destination, operationError);
-        } else if (entry.is_regular_file(operationError)) {
-            if (!relative.has_parent_path()
-                && notepadbuiltin::IsInstructionSource(relative.wstring())) {
-                iterator.increment(iteratorError);
-                continue;
-            }
+        } else if (!operationError && entry.is_regular_file(operationError)) {
             fs::create_directories(destination.parent_path(), operationError);
             if (!operationError) {
                 const bool destinationExists = fs::exists(destination, operationError);
@@ -336,7 +344,7 @@ struct Store::Impl {
                 skipped = false;
                 error = ERROR_FILE_TOO_LARGE;
             } else if (!skipped) {
-                saved = WriteTextAtomically(statePath, output, error);
+                saved = WriteTextAtomically(statePath, output, true, error);
                 if (saved) {
                     persisted = output;
                 }
@@ -362,8 +370,12 @@ struct Store::Impl {
                 writeFailed = !saved;
                 if (!saved) {
                     lastWriteError = error;
+                    if (!hasPending) {
+                        pending = std::move(state);
+                    }
                 }
                 if (!hasPending) {
+                    flushRequested = false;
                     idleCv.notify_all();
                 }
             }
@@ -399,7 +411,7 @@ OpenResult Store::Open(
     OpenResult result;
     std::error_code existsError;
     const bool rootExists = fs::exists(impl_->root, existsError);
-    if (existsError || (rootExists && IsReparsePoint(impl_->root))) {
+    if (existsError || IsReparsePoint(impl_->root) || (rootExists && !fs::is_directory(impl_->root, existsError))) {
         result.error = existsError
             ? static_cast<unsigned long>(existsError.value())
             : ERROR_REPARSE_TAG_INVALID;
@@ -409,7 +421,7 @@ OpenResult Store::Open(
     }
     existsError.clear();
     const bool stateExists = fs::exists(impl_->statePath, existsError);
-    if (existsError || (stateExists && IsReparsePoint(impl_->statePath))) {
+    if (existsError || IsReparsePoint(impl_->statePath)) {
         result.error = static_cast<unsigned long>(existsError.value());
         if (result.error == ERROR_SUCCESS) {
             result.error = ERROR_REPARSE_TAG_INVALID;
@@ -451,17 +463,6 @@ OpenResult Store::Open(
         return result;
     }
 
-    if (!CopyLegacyTree(legacyRoot, impl_->root, result.error, result.message)) {
-        result.state = legacyState;
-        debuglog::WriteError(
-            "[notepad][store] legacy migration blocked source=%ls target=%ls error=%lu reason=%s",
-            legacyRoot.c_str(),
-            impl_->root.c_str(),
-            result.error,
-            result.message.c_str());
-        return result;
-    }
-
     jsonutil::WriteJson(jsonutil::JsonValue(legacyState), impl_->persisted, 0);
     if (impl_->persisted.size() > kMaximumStateBytes) {
         result.error = ERROR_FILE_TOO_LARGE;
@@ -474,7 +475,17 @@ OpenResult Store::Open(
             static_cast<unsigned long long>(kMaximumStateBytes));
         return result;
     }
-    if (!WriteTextAtomically(impl_->statePath, impl_->persisted, result.error)) {
+    if (!CopyLegacyTree(legacyRoot, impl_->root, result.error, result.message)) {
+        result.state = legacyState;
+        debuglog::WriteError(
+            "[notepad][store] legacy migration blocked source=%ls target=%ls error=%lu reason=%s",
+            legacyRoot.c_str(),
+            impl_->root.c_str(),
+            result.error,
+            result.message.c_str());
+        return result;
+    }
+    if (!WriteTextAtomically(impl_->statePath, impl_->persisted, false, result.error)) {
         result.message = "global state could not be initialized";
         result.state = legacyState;
         debuglog::WriteError(
@@ -515,6 +526,12 @@ bool Store::Flush() {
         return true;
     }
     std::unique_lock lock(impl_->mutex);
+    if (impl_->writeFailed && !impl_->hasPending && !impl_->busy) {
+        impl_->hasPending = true;
+    }
+    if (!impl_->hasPending && !impl_->busy) {
+        return true;
+    }
     impl_->flushRequested = true;
     impl_->cv.notify_one();
     const bool completed = impl_->idleCv.wait_for(
@@ -530,7 +547,7 @@ void Store::Stop() {
         return;
     }
     if (!Flush()) {
-        debuglog::WriteError("[notepad][store] flush timed out during stop");
+        debuglog::WriteError("[notepad][store] snapshot could not be flushed during stop");
     }
     {
         std::lock_guard lock(impl_->mutex);

@@ -7,7 +7,6 @@
 #include "notepad_builtin_instruction.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -26,6 +25,7 @@ namespace fs = std::filesystem;
 
 constexpr unsigned int kCp1251 = 1251;
 constexpr auto kWatcherDebounce = std::chrono::milliseconds(300);
+constexpr auto kFallbackPollInterval = std::chrono::seconds(5);
 constexpr DWORD kWatcherFilter = FILE_NOTIFY_CHANGE_FILE_NAME
     | FILE_NOTIFY_CHANGE_DIR_NAME
     | FILE_NOTIFY_CHANGE_SIZE
@@ -188,9 +188,11 @@ bool IsExcludedTopLevelPath(const fs::path& relative) {
     return EqualsOrdinalInsensitive(name, L"images") || EqualsOrdinalInsensitive(name, L"export");
 }
 
-bool HasReparsePoint(const fs::directory_entry& entry) {
-    const DWORD attributes = GetFileAttributesW(entry.path().c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+bool IsInternalChange(const fs::path& relative) {
+    const std::wstring name = LowerOrdinal(relative.filename().wstring());
+    return IsExcludedTopLevelPath(relative)
+        || (!relative.has_parent_path() && (name == L"index.json" || name.starts_with(L"index.json.tmp.")))
+        || (name.starts_with(L".hbo-") && !IsTxtExtension(relative));
 }
 
 std::wstring RelativeKey(const fs::path& relative) {
@@ -351,33 +353,38 @@ bool SameVersion(const FileVersion& lhs, const FileVersion& rhs) {
         && lhs.identity == rhs.identity;
 }
 
-struct CacheIndex {
-    std::unordered_map<std::wstring, const FileSnapshot*> byPath{};
-    std::unordered_map<std::string, const FileSnapshot*> byIdentity{};
-    std::unordered_set<std::string> ambiguousIdentities{};
-};
+using CacheIndex = std::unordered_map<std::string_view, const FileSnapshot*>;
 
 CacheIndex BuildCacheIndex(const std::vector<FileSnapshot>& files) {
     CacheIndex result;
-    result.byPath.reserve(files.size());
-    result.byIdentity.reserve(files.size());
+    result.reserve(files.size());
     for (const FileSnapshot& file : files) {
-        const std::wstring pathKey = RelativeUtf8Key(file.relativePath);
-        if (!pathKey.empty()) {
-            result.byPath[pathKey] = &file;
+        if (!file.relativePath.empty()) {
+            result[file.relativePath] = &file;
         }
-        if (file.version.identity.empty()) {
-            continue;
-        }
-        const auto [_, inserted] = result.byIdentity.emplace(file.version.identity, &file);
-        if (!inserted) {
-            result.ambiguousIdentities.insert(file.version.identity);
-        }
-    }
-    for (const std::string& identity : result.ambiguousIdentities) {
-        result.byIdentity.erase(identity);
     }
     return result;
+}
+
+void CarryUnconsumedBodies(ScanResult& previous, ScanResult& current) {
+    std::unordered_map<std::string_view, FileSnapshot*> bodies;
+    bodies.reserve(previous.files.size());
+    for (FileSnapshot& file : previous.files) {
+        if (!file.bodyReused && file.status == FileStatus::Ready) {
+            bodies.emplace(file.relativePath, &file);
+        }
+    }
+    for (FileSnapshot& file : current.files) {
+        if (!file.bodyReused) {
+            continue;
+        }
+        const auto found = bodies.find(file.relativePath);
+        if (found != bodies.end() && SameVersion(found->second->version, file.version)
+            && found->second->version.contentHash == file.version.contentHash) {
+            file.text = std::move(found->second->text);
+            file.bodyReused = false;
+        }
+    }
 }
 
 FileSnapshot ScanFile(
@@ -393,10 +400,10 @@ FileSnapshot ScanFile(
     HANDLE file = CreateFileW(
         path.c_str(),
         GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_FLAG_OPEN_REPARSE_POINT,
         nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         snapshot.status = FileStatus::ReadError;
@@ -408,6 +415,12 @@ FileSnapshot ScanFile(
     if (!GetFileInformationByHandle(file, &before)) {
         snapshot.status = FileStatus::ReadError;
         snapshot.error = GetLastError();
+        CloseHandle(file);
+        return snapshot;
+    }
+    if ((before.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        snapshot.status = FileStatus::ReadError;
+        snapshot.error = ERROR_REPARSE_TAG_INVALID;
         CloseHandle(file);
         return snapshot;
     }
@@ -424,10 +437,8 @@ FileSnapshot ScanFile(
     const std::wstring pathKey = RelativeKey(relative);
     const bool pathDirty = forceReadAll || dirtyPaths.contains(pathKey);
     const FileSnapshot* cached = nullptr;
-    if (const auto pathIt = cache.byPath.find(pathKey); pathIt != cache.byPath.end()) {
+    if (const auto pathIt = cache.find(snapshot.relativePath); pathIt != cache.end()) {
         cached = pathIt->second;
-    } else if (const auto identityIt = cache.byIdentity.find(snapshot.version.identity); identityIt != cache.byIdentity.end()) {
-        cached = identityIt->second;
     }
     if (!pathDirty && cached && cached->status == FileStatus::Ready && SameVersion(cached->version, snapshot.version)) {
         snapshot.format = cached->format;
@@ -457,7 +468,9 @@ FileSnapshot ScanFile(
     CloseHandle(file);
 
     snapshot.version.contentHash = HashBytes(bytes);
-    if (!DecodeTextBytes(bytes, snapshot.text, snapshot.format)) {
+    const bool preferCp1251 = cached && cached->format.encoding == TextEncoding::Cp1251
+        && cached->version.contentHash == snapshot.version.contentHash;
+    if (!DecodeTextBytes(bytes, snapshot.text, snapshot.format, preferCp1251)) {
         snapshot.status = FileStatus::DecodeError;
         snapshot.error = ERROR_NO_UNICODE_TRANSLATION;
         return snapshot;
@@ -480,48 +493,28 @@ ScanResult ScanDirectory(
     result.generation = generation;
     result.metrics.generation = generation;
     result.metrics.watcherAvailable = watcherAvailable;
-    const CacheIndex cache = BuildCacheIndex(cachedFiles);
-
-    std::error_code iteratorError;
-    fs::recursive_directory_iterator iterator(
-        root,
-        fs::directory_options::skip_permission_denied,
-        iteratorError);
-    if (iteratorError) {
+    const DWORD rootAttributes = GetFileAttributesW(root.c_str());
+    if (rootAttributes == INVALID_FILE_ATTRIBUTES || (rootAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
         result.metrics.complete = false;
-        result.metrics.error = static_cast<unsigned long>(iteratorError.value());
+        result.metrics.error = rootAttributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_REPARSE_TAG_INVALID;
+        return result;
     }
+
+    const CacheIndex cache = BuildCacheIndex(cachedFiles);
+    std::error_code iteratorError;
+    fs::recursive_directory_iterator iterator(root, iteratorError);
     const fs::recursive_directory_iterator end;
-    while (iterator != end) {
+    while (iterator != end && !iteratorError) {
         if (cancelRequested.load(std::memory_order_relaxed)) {
             result.metrics.complete = false;
             result.metrics.error = ERROR_CANCELLED;
             break;
         }
-        if (iteratorError) {
-            result.metrics.complete = false;
-            result.metrics.error = static_cast<unsigned long>(iteratorError.value());
-            debuglog::WriteError(
-                "[notepad][txt] scan iterator failed root=%ls error=%d",
-                root.c_str(),
-                iteratorError.value());
-            iteratorError.clear();
-            iterator.increment(iteratorError);
-            continue;
-        }
-        const fs::directory_entry entry = *iterator;
+        const fs::directory_entry& entry = *iterator;
         ++result.metrics.entries;
-        std::error_code relativeError;
-        const fs::path relative = fs::relative(entry.path(), root, relativeError);
-        if (relativeError) {
-            iterator.increment(iteratorError);
-            continue;
-        }
+        const fs::path relative = entry.path().lexically_relative(root);
         if (IsExcludedTopLevelPath(relative)) {
-            std::error_code directoryError;
-            if (entry.is_directory(directoryError) && !directoryError) {
-                iterator.disable_recursion_pending();
-            }
+            iterator.disable_recursion_pending();
             iterator.increment(iteratorError);
             continue;
         }
@@ -530,16 +523,17 @@ ScanResult ScanDirectory(
             iterator.increment(iteratorError);
             continue;
         }
-        if (HasReparsePoint(entry)) {
-            std::error_code directoryError;
-            if (entry.is_directory(directoryError) && !directoryError) {
-                iterator.disable_recursion_pending();
+        const DWORD attributes = GetFileAttributesW(entry.path().c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            if (attributes == INVALID_FILE_ATTRIBUTES) {
+                result.metrics.complete = false;
+                result.metrics.error = GetLastError();
             }
+            iterator.disable_recursion_pending();
             iterator.increment(iteratorError);
             continue;
         }
-        std::error_code typeError;
-        if (entry.is_regular_file(typeError) && !typeError && IsTxtExtension(entry.path())) {
+        if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 && IsTxtExtension(entry.path())) {
             ++result.metrics.txtFiles;
             result.files.push_back(ScanFile(
                 entry.path(),
@@ -550,6 +544,10 @@ ScanResult ScanDirectory(
                 result.metrics));
         }
         iterator.increment(iteratorError);
+    }
+    if (iteratorError && result.metrics.complete) {
+        result.metrics.complete = false;
+        result.metrics.error = static_cast<unsigned long>(iteratorError.value());
     }
 
     std::sort(result.files.begin(), result.files.end(), [](const FileSnapshot& lhs, const FileSnapshot& rhs) {
@@ -563,23 +561,23 @@ ScanResult ScanDirectory(
 
 } // namespace
 
-bool DecodeTextBytes(std::string_view bytes, std::string& utf8Text, TextFormat& format) {
+bool DecodeTextBytes(std::string_view bytes, std::string& utf8Text, TextFormat& format, bool preferCp1251) {
     utf8Text.clear();
     format = {};
     std::string decoded;
-    if (bytes.size() >= 3
+    if (!preferCp1251 && bytes.size() >= 3
         && static_cast<unsigned char>(bytes[0]) == 0xEF
         && static_cast<unsigned char>(bytes[1]) == 0xBB
         && static_cast<unsigned char>(bytes[2]) == 0xBF) {
         const std::string_view payload = bytes.substr(3);
-        const std::wstring wide = DecodeMultiByte(payload, CP_UTF8, MB_ERR_INVALID_CHARS);
-        if (wide.empty() && !payload.empty()) {
+        if (!payload.empty() && MultiByteToWideChar(
+                CP_UTF8, MB_ERR_INVALID_CHARS, payload.data(), static_cast<int>(payload.size()), nullptr, 0) == 0) {
             return false;
         }
         decoded.assign(payload);
         format.encoding = TextEncoding::Utf8;
         format.bom = true;
-    } else if (bytes.size() >= 2
+    } else if (!preferCp1251 && bytes.size() >= 2
         && static_cast<unsigned char>(bytes[0]) == 0xFF
         && static_cast<unsigned char>(bytes[1]) == 0xFE) {
         if (!DecodeUtf16(bytes.substr(2), false, decoded)) {
@@ -587,7 +585,7 @@ bool DecodeTextBytes(std::string_view bytes, std::string& utf8Text, TextFormat& 
         }
         format.encoding = TextEncoding::Utf16Le;
         format.bom = true;
-    } else if (bytes.size() >= 2
+    } else if (!preferCp1251 && bytes.size() >= 2
         && static_cast<unsigned char>(bytes[0]) == 0xFE
         && static_cast<unsigned char>(bytes[1]) == 0xFF) {
         if (!DecodeUtf16(bytes.substr(2), true, decoded)) {
@@ -596,8 +594,8 @@ bool DecodeTextBytes(std::string_view bytes, std::string& utf8Text, TextFormat& 
         format.encoding = TextEncoding::Utf16Be;
         format.bom = true;
     } else {
-        const std::wstring utf8Wide = DecodeMultiByte(bytes, CP_UTF8, MB_ERR_INVALID_CHARS);
-        if (!utf8Wide.empty() || bytes.empty()) {
+        if (!preferCp1251 && (bytes.empty() || MultiByteToWideChar(
+                CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0) > 0)) {
             decoded.assign(bytes);
             format.encoding = TextEncoding::Utf8;
         } else {
@@ -612,6 +610,9 @@ bool DecodeTextBytes(std::string_view bytes, std::string& utf8Text, TextFormat& 
             format.encoding = TextEncoding::Cp1251;
         }
     }
+    if (decoded.find('\0') != std::string::npos) {
+        return false;
+    }
     format.newline = DetectNewlineStyle(decoded);
     utf8Text = NormalizeNewlines(decoded);
     return true;
@@ -619,17 +620,24 @@ bool DecodeTextBytes(std::string_view bytes, std::string& utf8Text, TextFormat& 
 
 bool EncodeTextBytes(std::string_view utf8Text, const TextFormat& format, std::string& bytes) {
     bytes.clear();
-    const std::string withNewlines = ApplyNewlineStyle(utf8Text, format.newline);
-    const std::wstring wide = DecodeMultiByte(withNewlines, CP_UTF8, MB_ERR_INVALID_CHARS);
-    if (wide.empty() && !withNewlines.empty()) {
+    if (utf8Text.find('\0') != std::string_view::npos) {
         return false;
     }
+    const std::string withNewlines = ApplyNewlineStyle(utf8Text, format.newline);
     if (format.encoding == TextEncoding::Utf8) {
+        if (!withNewlines.empty() && MultiByteToWideChar(
+                CP_UTF8, MB_ERR_INVALID_CHARS, withNewlines.data(), static_cast<int>(withNewlines.size()), nullptr, 0) == 0) {
+            return false;
+        }
         if (format.bom) {
             bytes.append("\xEF\xBB\xBF", 3);
         }
         bytes.append(withNewlines);
         return true;
+    }
+    const std::wstring wide = DecodeMultiByte(withNewlines, CP_UTF8, MB_ERR_INVALID_CHARS);
+    if (wide.empty() && !withNewlines.empty()) {
+        return false;
     }
     if (format.encoding == TextEncoding::Cp1251) {
         return EncodeMultiByte(wide, kCp1251, WC_NO_BEST_FIT_CHARS, bytes, true);
@@ -719,6 +727,7 @@ struct SyncService::Impl {
     bool directoryDirty = false;
     bool forceReadAll = false;
     bool watcherAvailable = false;
+    bool watcherStarting = false;
     std::atomic_bool cancelRequested{ false };
     std::chrono::steady_clock::time_point lastDirectoryChange{};
     std::unordered_set<std::wstring> dirtyPaths{};
@@ -745,6 +754,7 @@ struct SyncService::Impl {
             directoryDirty = false;
             forceReadAll = initialForceReadAll;
             watcherAvailable = false;
+            watcherStarting = true;
             dirtyPaths.clear();
         }
         worker = std::thread([this] { WorkerLoop(); });
@@ -753,7 +763,6 @@ struct SyncService::Impl {
     }
 
     void Stop() {
-        HANDLE handle = INVALID_HANDLE_VALUE;
         {
             std::lock_guard lock(mutex);
             if (!running && !worker.joinable() && !watcher.joinable()) {
@@ -761,15 +770,11 @@ struct SyncService::Impl {
             }
             stopping = true;
             cancelRequested.store(true, std::memory_order_relaxed);
-            handle = directoryHandle;
+            if (directoryHandle != INVALID_HANDLE_VALUE) {
+                CancelIoEx(directoryHandle, nullptr);
+            }
         }
         wake.notify_all();
-        if (handle != INVALID_HANDLE_VALUE) {
-            CancelIoEx(handle, nullptr);
-        }
-        if (watcher.joinable()) {
-            CancelSynchronousIo(watcher.native_handle());
-        }
         if (watcher.joinable()) {
             watcher.join();
         }
@@ -777,10 +782,6 @@ struct SyncService::Impl {
             worker.join();
         }
         std::lock_guard lock(mutex);
-        if (directoryHandle != INVALID_HANDLE_VALUE) {
-            CloseHandle(directoryHandle);
-            directoryHandle = INVALID_HANDLE_VALUE;
-        }
         running = false;
         stopping = false;
         cancelRequested.store(false, std::memory_order_relaxed);
@@ -833,10 +834,10 @@ struct SyncService::Impl {
     }
 
     void WorkerLoop() {
+        bool needsRetry = false;
         for (;;) {
             fs::path scanRoot;
             std::uint64_t scanGeneration = 0;
-            std::vector<FileSnapshot> scanCache;
             std::unordered_set<std::wstring> scanDirtyPaths;
             bool scanForceAll = false;
             bool scanWatcherAvailable = false;
@@ -845,6 +846,10 @@ struct SyncService::Impl {
                 for (;;) {
                     if (stopping) {
                         return;
+                    }
+                    if (watcherStarting) {
+                        wake.wait(lock);
+                        continue;
                     }
                     if (scanRequested) {
                         break;
@@ -857,11 +862,16 @@ struct SyncService::Impl {
                         wake.wait_until(lock, deadline);
                         continue;
                     }
-                    wake.wait(lock);
+                    if (!watcherAvailable || needsRetry) {
+                        if (wake.wait_for(lock, kFallbackPollInterval) == std::cv_status::timeout) {
+                            break;
+                        }
+                    } else {
+                        wake.wait(lock);
+                    }
                 }
                 scanRoot = root;
                 scanGeneration = generation;
-                scanCache = cachedFiles;
                 scanDirtyPaths = std::move(dirtyPaths);
                 dirtyPaths.clear();
                 scanForceAll = forceReadAll;
@@ -874,11 +884,15 @@ struct SyncService::Impl {
             ScanResult result = ScanDirectory(
                 scanRoot,
                 scanGeneration,
-                scanCache,
+                cachedFiles,
                 scanDirtyPaths,
                 scanForceAll,
                 scanWatcherAvailable,
                 cancelRequested);
+            needsRetry = !result.metrics.complete
+                || std::any_of(result.files.begin(), result.files.end(), [](const FileSnapshot& file) {
+                    return file.status == FileStatus::ReadError;
+                });
             debuglog::WriteInfo(
                 "[notepad][txt][perf] generation=%llu entries=%zu txt=%zu read=%zu reused=%zu bytes=%llu scan=%.2fms watcher=%d complete=%d error=%lu",
                 static_cast<unsigned long long>(result.generation),
@@ -895,6 +909,9 @@ struct SyncService::Impl {
                 std::lock_guard lock(mutex);
                 if (stopping || generation != scanGeneration) {
                     continue;
+                }
+                if (latestScan) {
+                    CarryUnconsumedBodies(*latestScan, result);
                 }
                 cachedFiles.clear();
                 cachedFiles.reserve(result.files.size());
@@ -923,52 +940,53 @@ struct SyncService::Impl {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr,
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REPARSE_POINT,
             nullptr);
-        if (handle == INVALID_HANDLE_VALUE) {
-            const DWORD error = GetLastError();
-            debuglog::WriteError(
-                "[notepad][txt] watcher open failed root=%ls error=%lu",
-                watchRoot.c_str(),
-                error);
-            return;
-        }
-        {
-            std::lock_guard lock(mutex);
-            if (stopping) {
-                CloseHandle(handle);
-                return;
+        DWORD error = handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        HANDLE event = nullptr;
+        if (error == ERROR_SUCCESS) {
+            event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!event) {
+                error = GetLastError();
             }
-            directoryHandle = handle;
-            watcherAvailable = true;
         }
-
-        std::vector<std::byte> buffer(64 * 1024);
-        for (;;) {
-            DWORD bytesReturned = 0;
-            const BOOL success = ReadDirectoryChangesW(
-                handle,
-                buffer.data(),
-                static_cast<DWORD>(buffer.size()),
-                TRUE,
-                kWatcherFilter,
-                &bytesReturned,
-                nullptr,
-                nullptr);
-            if (!success) {
-                const DWORD error = GetLastError();
-                bool isStopping = false;
-                {
-                    std::lock_guard lock(mutex);
-                    isStopping = stopping;
-                    watcherAvailable = false;
+        alignas(DWORD) std::byte buffer[64 * 1024];
+        while (error == ERROR_SUCCESS) {
+            OVERLAPPED overlapped{};
+            overlapped.hEvent = event;
+            {
+                // Serialize starting an I/O with Stop so cancellation cannot miss it.
+                std::lock_guard lock(mutex);
+                if (stopping) {
+                    break;
                 }
-                if (!isStopping && error != ERROR_OPERATION_ABORTED) {
-                    debuglog::WriteError(
-                        "[notepad][txt] watcher read failed root=%ls error=%lu",
-                        watchRoot.c_str(),
-                        error);
+                ResetEvent(event);
+                if (!ReadDirectoryChangesW(
+                        handle,
+                        buffer,
+                        sizeof(buffer),
+                        TRUE,
+                        kWatcherFilter,
+                        nullptr,
+                        &overlapped,
+                        nullptr)) {
+                    error = GetLastError();
+                    break;
+                }
+                directoryHandle = handle;
+                if (watcherStarting) {
+                    watcherStarting = false;
+                    watcherAvailable = true;
+                    wake.notify_all();
+                }
+            }
+            DWORD bytesReturned = 0;
+            if (!GetOverlappedResult(handle, &overlapped, &bytesReturned, TRUE)) {
+                error = GetLastError();
+                if (error == ERROR_NOTIFY_ENUM_DIR) {
                     NotifyDirectoryChange({}, true);
+                    error = ERROR_SUCCESS;
+                    continue;
                 }
                 break;
             }
@@ -982,10 +1000,10 @@ struct SyncService::Impl {
             bool relevant = false;
             DWORD offset = 0;
             for (;;) {
-                const auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(buffer.data() + offset);
+                const auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(buffer + offset);
                 std::wstring relative(info->FileName, info->FileNameLength / sizeof(wchar_t));
                 const fs::path relativePath(relative);
-                if (!relative.empty() && !IsExcludedTopLevelPath(relativePath)) {
+                if (!relative.empty() && !IsInternalChange(relativePath)) {
                     relevant = true;
                     if (info->Action == FILE_ACTION_MODIFIED) {
                         paths.insert(RelativeKey(relativePath));
@@ -1003,6 +1021,27 @@ struct SyncService::Impl {
             if (relevant || all) {
                 NotifyDirectoryChange(std::move(paths), all);
             }
+        }
+        {
+            std::lock_guard lock(mutex);
+            directoryHandle = INVALID_HANDLE_VALUE;
+            if (error != ERROR_SUCCESS && !stopping) {
+                debuglog::WriteError(
+                    "[notepad][txt] watcher unavailable root=%ls error=%lu; polling",
+                    watchRoot.c_str(),
+                    error);
+                forceReadAll = true;
+                scanRequested = true;
+            }
+            watcherAvailable = false;
+            watcherStarting = false;
+        }
+        wake.notify_all();
+        if (event) {
+            CloseHandle(event);
+        }
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
         }
     }
 };

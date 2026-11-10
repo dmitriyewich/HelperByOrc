@@ -605,11 +605,6 @@ enum class BindListStyle {
     TwoPane = 1,
 };
 
-enum class TwoPaneActivePane {
-    Folders = 0,
-    Binds = 1,
-};
-
 inline std::string BuildBindDisplayLabel(const HotkeyEntry& hotkey) {
     std::string label = Trim(hotkey.label);
     if (!label.empty()) {
@@ -1820,6 +1815,12 @@ inline bool TryGetExplorerFolderDragId(const ImGuiPayload* payload, int& folderI
     return true;
 }
 
+inline bool CanStartOrContinueFolderDrag(ImGuiID rowId) {
+    const ImGuiPayload* payload = ActiveExplorerDragPayload();
+    return ImGui::GetIO().KeyShift
+        || (payload && payload->IsDataType(kFolderDragPayload) && payload->SourceId == rowId);
+}
+
 inline FolderNode* FindFolderByIdR(std::vector<std::unique_ptr<FolderNode>>& from, int id) {
     for (auto& u : from) {
         if (!u) {
@@ -1988,6 +1989,13 @@ struct BinderModule::Impl {
     std::string twoPaneFolderSearch{};
     std::string twoPaneBindSearch{};
     std::optional<FolderMoveUndo> folderMoveUndo_{};
+    struct FolderDropTarget {
+        FolderNode* folder = nullptr;
+        int insertIndex = 0;
+        std::string_view source;
+        std::string categoryId;
+    };
+    std::optional<FolderDropTarget> folderDropTarget_{};
 
     binder_editor::State editor{};
     icon_picker::State iconPickerState{};
@@ -2066,7 +2074,6 @@ struct BinderModule::Impl {
     BindListStyle bindListStyle = BindListStyle::Explorer;
     bool saveLastOpenFolder = true;
     bool saveFolderOpenState = false;
-    TwoPaneActivePane twoPaneActivePane = TwoPaneActivePane::Binds;
     int textConfirmationWaitTimeoutMs = kDefaultTextConfirmationWaitTimeoutMs;
     bool quickMenuOpen = false;
     std::string quickMenuActiveCategoryId{};
@@ -2431,32 +2438,40 @@ struct BinderModule::Impl {
     void ApplyFolderMoveUndo();
 
     void DrawFolderPopups();
+    void ApplyFolderDrop();
+    void DeleteFolderFromList(FolderNode* folder, bool keepContents);
     void DrawCategoryTabs();
     void DrawCategoryPopups();
     void DrawExplorerPane();
+    struct TwoPaneFolderRow {
+        FolderNode* folder;
+        int depth;
+        bool inlineCreate = false;
+    };
+    struct TwoPaneBindRow {
+        int index;
+        int orderIndex;
+    };
     void DrawTwoPaneBinder();
     void DrawTwoPaneFolderPane();
-    void DrawTwoPaneRootRow(int& rowIndex, std::wstring_view filter);
+    void DrawTwoPaneRootRow();
     bool TwoPaneFolderMatchesFilter(const FolderNode& folder, std::wstring_view filter) const;
-    void DrawTwoPaneFolderNode(FolderNode& folder, int depth, int& rowIndex, std::wstring_view filter);
-    void DrawTwoPaneFolderInlineEditRow(FolderNode* parent, int depth, int& rowIndex);
+    void DrawTwoPaneFolderNode(FolderNode& folder, int depth, int rowIndex, bool searchActive);
+    void DrawTwoPaneFolderInlineEditRow(FolderNode* parent, int depth, int rowIndex);
     void DrawTwoPaneBindPane();
     void DrawTwoPaneBindDirectory();
     bool TwoPaneBindMatchesFilter(const HotkeyEntry& hotkey, std::wstring_view filter) const;
     int FolderOrderIndex(FolderNode* folder) const;
-    void SetTwoPaneActivePane(TwoPaneActivePane pane);
-    void DrawTwoPaneKeyboardShortcuts(bool focused);
-    void DrawTwoPaneFolderKeyboardShortcuts();
-    void DrawTwoPaneBindKeyboardShortcuts();
-    void MoveTwoPaneFolderSelection(int delta, std::wstring_view filter);
-    void MoveTwoPaneBindSelection(int delta, std::wstring_view filter);
-    std::vector<FolderNode*> CollectTwoPaneVisibleFolders(std::wstring_view filter);
-    void CollectTwoPaneVisibleFolderNodes(FolderNode& folder, std::wstring_view filter, std::vector<FolderNode*>& out);
-    std::vector<int> CollectTwoPaneVisibleBindIndices(std::wstring_view filter);
+    void DrawTwoPaneFolderKeyboardShortcuts(const std::vector<TwoPaneFolderRow>& rows, float startY, float rowHeight);
+    void DrawTwoPaneBindKeyboardShortcuts(const std::vector<TwoPaneBindRow>& rows);
+    void CollectTwoPaneFolderRows(FolderNode& folder, int depth, std::wstring_view filter, std::vector<TwoPaneFolderRow>& rows);
     void DrawBindDeletePopup();
     void DrawExplorerToolbar();
     void DrawExplorerSearchResults();
     void DrawExplorerDirectory();
+    bool AcceptExplorerListDrop(
+        const ImRect& rect, ImGuiID id, FolderNode* target, int insertIndex,
+        bool acceptFolderPayload, std::string_view bindSource, std::string_view folderSource);
     void DrawExplorerEmptyAreaContextMenu(const char* popupId);
     void DrawExplorerInlineFolderEditRow(int rowIndex, const ExplorerListLayout& layout, const ImRect& rowRect);
     void DrawExplorerInlineFolderEditContent(const ExplorerListLayout& layout, const ImRect& rowRect, bool selected);
@@ -2466,7 +2481,8 @@ struct BinderModule::Impl {
         int rowIndex,
         const ExplorerListLayout& layout,
         const ImRect& rowRect,
-        bool acceptFolderPayload = true);
+        bool acceptFolderPayload = true,
+        int visualRowIndex = -1);
     void DrawExplorerKeyboardShortcuts(bool focused);
     void DrawExplorerBreadcrumb();
     void DrawMoveBindPopup();

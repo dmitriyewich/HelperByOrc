@@ -108,7 +108,8 @@ constexpr std::string_view kInstruction = R"NOTEPAD(#center #font30 #color4FA3FF
 #font18 #colorFFD166 8. Размеры, выравнивание и интервалы
 
 #font12 Размер 12. #font14 Размер 14. #font16 Размер 16.
-#font18 Размер 18. #font30 Размер 30. #font Обычный размер.
+#font18 Размер 18. #font22 Размер 22. #font30 Размер 30. #font Обычный размер.
+#quote Можно указать любой целый размер от 12 до 30.
 #small Короткая форма small — размер 12.
 #big Короткая форма big — размер 18.
 #left Выравнивание слева.

@@ -1,5 +1,53 @@
 #include "binder_module_impl.h"
 
+bool BinderModule::Impl::AcceptExplorerListDrop(
+    const ImRect& rect,
+    const ImGuiID id,
+    FolderNode* target,
+    const int insertIndex,
+    const bool acceptFolderPayload,
+    std::string_view bindSource,
+    std::string_view folderSource) {
+    const ImGuiPayload* activePayload = ActiveExplorerDragPayload();
+    if (!activePayload || !ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)
+        || !ImGui::BeginDragDropTargetCustom(rect, id)) {
+        return false;
+    }
+
+    constexpr ImGuiDragDropFlags flags =
+        ImGuiDragDropFlags_AcceptBeforeDelivery | ImGuiDragDropFlags_AcceptNoDrawDefaultRect;
+    bool preview = false;
+    if (IsExplorerBindDragPayload(activePayload) && !bindSource.empty()) {
+        const int index = *static_cast<const int*>(activePayload->Data);
+        if (index >= 0 && index < static_cast<int>(hotkeys.size())) {
+            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kBindDragPayload, flags)) {
+                preview = ImGui::IsMouseDown(ImGuiMouseButton_Left) || payload->IsDelivery();
+                if (payload->IsDelivery()) {
+                    MoveBindToExplorerDirectory(index, target, insertIndex, bindSource);
+                }
+            }
+        }
+    } else if (acceptFolderPayload) {
+        int folderId = 0;
+        bool noop = false;
+        if (TryGetExplorerFolderDragId(activePayload, folderId)
+            && CanMoveFolderToExplorerDirectory(folderId, target, insertIndex, &noop) && !noop) {
+            folderDropTarget_ = FolderDropTarget{ target, insertIndex, folderSource };
+            preview = true;
+        }
+    }
+    ImGui::EndDragDropTarget();
+    return preview;
+}
+
+namespace {
+void ScrollExplorerRowIntoView(const ImRect& rowRect) {
+    if (!ImGui::GetCurrentWindowRead()->ClipRect.Contains(rowRect)) {
+        ImGui::SetScrollFromPosY(rowRect.GetCenter().y - ImGui::GetWindowPos().y, 0.5f);
+    }
+}
+}
+
 void BinderModule::Impl::DrawExplorerBreadcrumb() {
     UiSettings& ui = UiSettings::Instance();
     struct BreadcrumbCrumb {
@@ -79,7 +127,7 @@ void BinderModule::Impl::DrawExplorerBreadcrumb() {
 
     ImGui::PushClipRect(barRect.Min, barRect.Max, true);
     float x = barRect.Min.x + barPadX;
-    const float y = barRect.Min.y + std::floor((barHeight - ImGui::GetFrameHeight()) * 0.5f);
+    const float y = barRect.Min.y;
     for (std::size_t i = 0; i < visibleCrumbs.size(); ++i) {
         BreadcrumbCrumb& crumb = visibleCrumbs[i];
         if (i != 0) {
@@ -158,7 +206,8 @@ void BinderModule::Impl::DrawExplorerBreadcrumb() {
     }
     ImGui::PopClipRect();
 
-    ImGui::SetCursorScreenPos(ImVec2(barRect.Min.x, barRect.Max.y));
+    ImGui::SetCursorScreenPos(barRect.Min);
+    ImGui::Dummy(barRect.GetSize());
 }
 
 void BinderModule::Impl::DrawExplorerToolbar() {
@@ -260,32 +309,37 @@ void BinderModule::Impl::DrawExplorerInlineFolderEditContent(
     const float inputMaxX = std::max(inputX + ScaleUi(48.0f), layout.actionsX - ScaleUi(8.0f));
     const float inputWidth = std::max(ScaleUi(48.0f), inputMaxX - inputX);
 
+    constexpr char inputId[] = "##folder_inline_name";
+    const bool escapePressed = ImGui::GetActiveID() == ImGui::GetID(inputId)
+        && ImGui::IsKeyPressed(ImGuiKey_Escape, false);
     if (folderInlineEdit.focusPending) {
+        ScrollExplorerRowIntoView(rowRect);
         ImGui::SetKeyboardFocusHere();
         folderInlineEdit.focusPending = false;
     }
     ImGui::SetCursorScreenPos(ImVec2(inputX, inputY));
     ImGui::SetNextItemWidth(inputWidth);
     const bool submitted = InputTextString(
-        "##folder_inline_name",
+        inputId,
         folderInlineEdit.name,
         ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue,
         128);
-    const bool escapePressed = ImGui::IsItemActive() && ImGui::IsKeyPressed(ImGuiKey_Escape, false);
     const bool deactivatedAfterEdit = ImGui::IsItemDeactivatedAfterEdit();
 
     ImGui::SetCursorScreenPos(ImVec2(
         std::floor(layout.actionsX + layout.actionsW - actionGroupWidth),
         std::floor(rowRect.Min.y + std::max(0.0f, (layout.rowHeight - buttonSide) * 0.5f))));
     const bool saveClicked = BinderListFlatIconButton(ui_icons::Check, "##folder_inline_save", ui.Text(UiText::Save), buttonSize, visual.enabled);
+    const bool saveHeld = ImGui::IsItemActive();
     ImGui::SameLine(0.0f, buttonGap);
     const bool cancelClicked = BinderListFlatIconButton(ui_icons::Delete, "##folder_inline_cancel", ui.Text(UiText::Cancel), buttonSize, visual.danger);
+    const bool cancelHeld = ImGui::IsItemActive();
 
     if (cancelClicked || escapePressed) {
         CancelInlineFolderEdit();
         return;
     }
-    if (saveClicked || submitted || deactivatedAfterEdit) {
+    if (saveClicked || submitted || (deactivatedAfterEdit && !saveHeld && !cancelHeld)) {
         (void)CommitInlineFolderEdit();
     }
 }
@@ -313,7 +367,8 @@ void BinderModule::Impl::DrawExplorerFolderRow(
     const BinderListVisualStyle& visual = BinderListStyleTokens();
     const bool folderEffectivelyEnabled = IsFolderEffectivelyEnabled(&folder);
     ImDrawList* drawList = ImGui::GetWindowDrawList();
-    const bool hovered = ImGui::IsMouseHoveringRect(rowRect.Min, rowRect.Max, true);
+    const bool hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)
+        && ImGui::IsMouseHoveringRect(rowRect.Min, rowRect.Max);
 
     DrawBinderListRowBackground(drawList, rowRect, rowIndex, selected, hovered);
     if (!folderEffectivelyEnabled) {
@@ -333,116 +388,36 @@ void BinderModule::Impl::DrawExplorerFolderRow(
     const bool clicked = ImGui::InvisibleButton(
         "##folder_row",
         ImVec2(rowHitWidth, layout.rowHeight),
-        ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-    const bool rowItemHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
-    const bool doubleClicked = rowItemHovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-    std::optional<FolderDropZone> dropPreviewZone{};
-    const auto drawRowDropPreview = [&](FolderDropZone zone) {
-        ImGui::PushClipRect(rowRect.Min, rowRect.Max, true);
-        DrawFolderDropPreview(rowRect, zone);
-        ImGui::PopClipRect();
-    };
-    if (clicked || doubleClicked) {
+        ImGuiButtonFlags_PressedOnClickRelease | ImGuiButtonFlags_PressedOnDoubleClick);
+    const ImGuiID rowId = ImGui::GetItemID();
+    if (clicked) {
+        SelectExplorerFolder(&folder);
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            OpenFolder(&folder, true);
+        }
+    }
+    if (!ActiveExplorerDragPayload() && ImGui::OpenPopupOnItemClick("##binder_folder_actions")) {
         SelectExplorerFolder(&folder);
     }
-    if (doubleClicked) {
-        OpenFolder(&folder, true);
-    }
     if (selected && explorerSelectionScrollPending) {
-        ImGui::SetScrollHereY(0.50f);
+        ScrollExplorerRowIntoView(rowRect);
         explorerSelectionScrollPending = false;
     }
 
-    if (hovered) {
-        if (const ImGuiPayload* payload = ActiveExplorerDragPayload()) {
-            const FolderDropZone zone = ResolveFolderDropZone(rowRect);
-            if (IsExplorerBindDragPayload(payload)) {
-                dropPreviewZone = zone;
-            } else {
-                int folderId = 0;
-                if (TryGetExplorerFolderDragId(payload, folderId)) {
-                    const bool into = zone == FolderDropZone::Into;
-                    FolderNode* targetFolder = into ? &folder : currentFolder;
-                    const int insertIndex = into
-                        ? static_cast<int>(folder.items.size())
-                        : rowIndex + (zone == FolderDropZone::After ? 1 : 0);
-                    if (CanMoveFolderToExplorerDirectory(folderId, targetFolder, insertIndex)) {
-                        dropPreviewZone = zone;
-                    }
-                }
-            }
-        }
-    }
-
-    if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoDisableHover)) {
+    if (CanStartOrContinueFolderDrag(rowId) && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoDisableHover)) {
         const int folderId = folder.id;
         ImGui::SetDragDropPayload(kFolderDragPayload, &folderId, sizeof(folderId));
         ImGui::TextUnformatted(folder.name.c_str());
         ImGui::EndDragDropSource();
     }
 
-    if (ImGui::BeginDragDropTarget()) {
-        const FolderDropZone zone = ResolveFolderDropZone(rowRect);
-        const bool into = zone == FolderDropZone::Into;
-        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kBindDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
-            if (payload->Data != nullptr && payload->DataSize == sizeof(int)) {
-                dropPreviewZone = zone;
-                if (payload->IsDelivery()) {
-                    const int hotkeyIndex = *static_cast<const int*>(payload->Data);
-                    if (into) {
-                        MoveBindToExplorerDirectory(hotkeyIndex, &folder, std::nullopt, "explorer_folder_drop");
-                    } else {
-                        MoveBindToExplorerDirectory(
-                            hotkeyIndex,
-                            currentFolder,
-                            rowIndex + (zone == FolderDropZone::After ? 1 : 0),
-                            "explorer_bind_reorder");
-                    }
-                }
-            }
-        }
-        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kFolderDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
-            if (payload->Data != nullptr && payload->DataSize == sizeof(int)) {
-                const int folderId = *static_cast<const int*>(payload->Data);
-                FolderNode* targetFolder = into ? &folder : currentFolder;
-                const int insertIndex = into
-                    ? static_cast<int>(folder.items.size())
-                    : rowIndex + (zone == FolderDropZone::After ? 1 : 0);
-                const bool validTarget = CanMoveFolderToExplorerDirectory(
-                    folderId,
-                    targetFolder,
-                    insertIndex);
-                if (validTarget) {
-                    dropPreviewZone = zone;
-                }
-                if (payload->IsDelivery()) {
-                    if (!validTarget) {
-                        debuglog::WriteError(
-                            "[binder] explorer folder drop rejected id=%d target=folder_row zone=%d",
-                            folderId,
-                            static_cast<int>(zone));
-                    } else {
-                        if (into) {
-                            MoveFolderToExplorerDirectory(
-                                folderId,
-                                &folder,
-                                static_cast<int>(folder.items.size()),
-                                "explorer_folder_into",
-                                true);
-                        } else {
-                            MoveFolderToExplorerDirectory(
-                                folderId,
-                                currentFolder,
-                                rowIndex + (zone == FolderDropZone::After ? 1 : 0),
-                                "explorer_folder_reorder",
-                                true);
-                        }
-                    }
-                }
-            }
-        }
-        ImGui::EndDragDropTarget();
-    }
+    const FolderDropZone zone = ResolveFolderDropZone(rowRect);
+    const bool into = zone == FolderDropZone::Into;
+    const bool showDropPreview = AcceptExplorerListDrop(
+        rowRect, rowId, into ? &folder : currentFolder,
+        into ? static_cast<int>(folder.items.size()) : rowIndex + (zone == FolderDropZone::After ? 1 : 0),
+        true, into ? "explorer_folder_drop" : "explorer_bind_reorder",
+        into ? "explorer_folder_into" : "explorer_folder_reorder");
 
     const float textY = rowRect.Min.y + std::floor((layout.rowHeight - ImGui::GetTextLineHeight()) * 0.5f);
     ImVec4 iconColor = selected || hovered ? visual.headerText : visual.mutedText;
@@ -569,8 +544,10 @@ void BinderModule::Impl::DrawExplorerFolderRow(
         }
         ImGui::EndPopup();
     }
-    if (dropPreviewZone.has_value()) {
-        drawRowDropPreview(*dropPreviewZone);
+    if (showDropPreview) {
+        ImGui::PushClipRect(rowRect.Min, rowRect.Max, true);
+        DrawFolderDropPreview(rowRect, zone);
+        ImGui::PopClipRect();
     }
     ImGui::SetCursorScreenPos(ImVec2(rowRect.Min.x, rowRect.Max.y));
     ImGui::PopID();
@@ -581,7 +558,8 @@ void BinderModule::Impl::DrawExplorerBindRow(
     const int rowIndex,
     const ExplorerListLayout& layout,
     const ImRect& rowRect,
-    const bool acceptFolderPayload) {
+    const bool acceptFolderPayload,
+    const int visualRowIndex) {
     if (index < 0 || index >= static_cast<int>(hotkeys.size())) {
         return;
     }
@@ -593,7 +571,8 @@ void BinderModule::Impl::DrawExplorerBindRow(
     const float iconButtonSide = std::ceil(ImGui::GetFrameHeight() - ScaleUi(1.0f));
     const ImVec2 iconButtonSize(iconButtonSide, iconButtonSide);
     const float actionButtonGap = ScaleUi(4.0f);
-    const bool rowHovered = ImGui::IsMouseHoveringRect(rowRect.Min, rowRect.Max, true);
+    const bool rowHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)
+        && ImGui::IsMouseHoveringRect(rowRect.Min, rowRect.Max);
     const bool selected = IsExplorerBindSelected(index);
     const bool modernVisual = layout.modernVisual;
     const bool isRunning = IsHotkeyRunning(index);
@@ -602,12 +581,13 @@ void BinderModule::Impl::DrawExplorerBindRow(
     const bool effectivelyEnabled = hotkey.enabled && folderEnabled;
     const bool disabledByFolder = hotkey.enabled && !folderEnabled;
 
+    const int stripeIndex = visualRowIndex >= 0 ? visualRowIndex : rowIndex;
     if (modernVisual) {
-        DrawBinderListRowBackground(drawList, rowRect, rowIndex, selected, rowHovered);
+        DrawBinderListRowBackground(drawList, rowRect, stripeIndex, selected, rowHovered);
     } else {
         ImVec4 rowBg = style.Colors[ImGuiCol_HeaderHovered];
         rowBg.w = rowHovered ? 0.14f : 0.0f;
-        if (rowIndex % 2 != 0 && !rowHovered && !selected) {
+        if (stripeIndex % 2 != 0 && !rowHovered && !selected) {
             rowBg = style.Colors[ImGuiCol_FrameBg];
             rowBg.w = 0.10f;
         }
@@ -626,7 +606,7 @@ void BinderModule::Impl::DrawExplorerBindRow(
             ImDrawFlags_StrokeLegacy);
     }
 
-    ImGui::PushID(index);
+    ImGui::PushID(hotkey.orderId.c_str());
 
     const ImRect rowHitRect(
         rowRect.Min,
@@ -635,17 +615,22 @@ void BinderModule::Impl::DrawExplorerBindRow(
     const bool bindClicked = ImGui::InvisibleButton(
         "##bind_row",
         rowHitRect.GetSize(),
-        ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-    const bool bindHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
-    const bool showBindTooltip = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
-    std::optional<FolderDropZone> dropPreviewZone{};
-    const auto drawRowDropPreview = [&](FolderDropZone zone) {
-        ImGui::PushClipRect(rowRect.Min, rowRect.Max, true);
-        DrawFolderDropPreview(rowRect, zone);
-        ImGui::PopClipRect();
-    };
+        ImGuiButtonFlags_PressedOnClickRelease | ImGuiButtonFlags_PressedOnDoubleClick);
+    const ImGuiID rowId = ImGui::GetItemID();
+    const bool bindHovered = ImGui::IsItemHovered();
+    const bool showBindTooltip = !ActiveExplorerDragPayload() && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
     if (bindClicked) {
         SelectExplorerBind(index);
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            StartEditing(index, false);
+        }
+    }
+    if (!ActiveExplorerDragPayload() && ImGui::OpenPopupOnItemClick("##binder_bind_actions")) {
+        SelectExplorerBind(index);
+    }
+    if (selected && explorerSelectionScrollPending) {
+        ScrollExplorerRowIntoView(rowRect);
+        explorerSelectionScrollPending = false;
     }
 
     ImVec4 iconColor = style.Colors[effectivelyEnabled ? ImGuiCol_Text : ImGuiCol_TextDisabled];
@@ -678,15 +663,13 @@ void BinderModule::Impl::DrawExplorerBindRow(
     const float textAvailableWidth = std::max(0.0f, bindRect.GetWidth() - bindPadX * 2.0f);
     const std::string displayLabel = BuildBindDisplayLabel(hotkey);
     const std::string bindTitle = "\xE2\x84\x96" + std::to_string(hotkey.number) + " " + displayLabel;
-    const LaunchCellContent launchContent = BuildLaunchCellContent(hotkey);
-    const std::string launchRaw = launchContent.primary.empty() ? std::string{} : " (" + launchContent.primary + ")";
     const float launchGap = ScaleUi(6.0f);
     const float titleWidth = ImGui::CalcTextSize(bindTitle.c_str()).x;
     const float minLaunchWidth = ScaleUi(42.0f);
     const float remainingForLaunch = textAvailableWidth - titleWidth - launchGap;
-    const bool drawLaunch = !launchRaw.empty() && remainingForLaunch >= minLaunchWidth;
+    const bool drawLaunch = remainingForLaunch >= minLaunchWidth;
     const std::string launchLabel = drawLaunch
-        ? EllipsizeText(launchRaw, std::max(0.0f, remainingForLaunch))
+        ? EllipsizeText(" (" + BuildLaunchCellContent(hotkey).primary + ")", remainingForLaunch)
         : std::string{};
     const float launchWidth = drawLaunch ? ImGui::CalcTextSize(launchLabel.c_str()).x : 0.0f;
     const float titleMaxWidth = std::max(0.0f, textAvailableWidth - (drawLaunch ? launchWidth + launchGap : 0.0f));
@@ -728,86 +711,18 @@ void BinderModule::Impl::DrawExplorerBindRow(
             launchLabel.c_str());
     }
     ImGui::PopClipRect();
-    if (bindHovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-        SelectExplorerBind(index);
-        StartEditing(index, false);
-    }
-    if (selected && explorerSelectionScrollPending) {
-        ImGui::SetScrollHereY(0.50f);
-        explorerSelectionScrollPending = false;
-    }
-    if (rowHovered) {
-        if (const ImGuiPayload* payload = ActiveExplorerDragPayload()) {
-            FolderDropZone zone = ResolveFolderDropZone(rowRect);
-            if (zone == FolderDropZone::Into) {
-                zone = FolderDropZone::After;
-            }
-            if (IsExplorerBindDragPayload(payload)) {
-                dropPreviewZone = zone;
-            } else if (acceptFolderPayload) {
-                int folderId = 0;
-                if (TryGetExplorerFolderDragId(payload, folderId)) {
-                    const int insertIndex = rowIndex + (zone == FolderDropZone::After ? 1 : 0);
-                    if (CanMoveFolderToExplorerDirectory(folderId, currentFolder, insertIndex)) {
-                        dropPreviewZone = zone;
-                    }
-                }
-            }
-        }
-    }
     if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoDisableHover)) {
         const int hotkeyIndex = index;
         ImGui::SetDragDropPayload(kBindDragPayload, &hotkeyIndex, sizeof(hotkeyIndex));
-        ImGui::TextUnformatted(bindName.c_str());
+        ImGui::TextUnformatted(bindTitle.c_str());
         ImGui::EndDragDropSource();
     }
-    if (ImGui::BeginDragDropTarget()) {
-        FolderDropZone zone = ResolveFolderDropZone(rowRect);
-        if (zone == FolderDropZone::Into) {
-            zone = FolderDropZone::After;
-        }
-        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kBindDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
-            if (payload->Data != nullptr && payload->DataSize == sizeof(int)) {
-                dropPreviewZone = zone;
-                if (payload->IsDelivery()) {
-                    const int hotkeyIndex = *static_cast<const int*>(payload->Data);
-                    MoveBindToExplorerDirectory(
-                        hotkeyIndex,
-                        currentFolder,
-                        rowIndex + (zone == FolderDropZone::After ? 1 : 0),
-                        "explorer_bind_reorder");
-                }
-            }
-        }
-        if (acceptFolderPayload) {
-            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kFolderDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
-                if (payload->Data != nullptr && payload->DataSize == sizeof(int)) {
-                    const int folderId = *static_cast<const int*>(payload->Data);
-                    const int insertIndex = rowIndex + (zone == FolderDropZone::After ? 1 : 0);
-                    const bool validTarget = CanMoveFolderToExplorerDirectory(folderId, currentFolder, insertIndex);
-                    if (validTarget) {
-                        dropPreviewZone = zone;
-                    }
-                    if (payload->IsDelivery()) {
-                        if (!validTarget) {
-                            debuglog::WriteError(
-                                "[binder] explorer folder drop rejected id=%d target=bind_row zone=%d",
-                                folderId,
-                                static_cast<int>(zone));
-                        } else {
-                            MoveFolderToExplorerDirectory(
-                                folderId,
-                                currentFolder,
-                                rowIndex + (zone == FolderDropZone::After ? 1 : 0),
-                                "explorer_folder_reorder",
-                                true);
-                        }
-                    }
-                }
-            }
-        }
-        ImGui::EndDragDropTarget();
-    }
+
+    const FolderDropZone zone = ImGui::GetIO().MousePos.y < rowRect.GetCenter().y
+        ? FolderDropZone::Before : FolderDropZone::After;
+    const bool showDropPreview = AcceptExplorerListDrop(
+        rowRect, rowId, currentFolder, rowIndex + (zone == FolderDropZone::After ? 1 : 0),
+        acceptFolderPayload, "explorer_bind_reorder", "explorer_folder_reorder");
     if (showBindTooltip) {
         std::vector<std::string> tooltipLines{
             ui.Format(UiText::BindListEntryFormat, hotkey.number, displayLabel.c_str()),
@@ -822,10 +737,7 @@ void BinderModule::Impl::DrawExplorerBindRow(
         ImGui::SetTooltip("%s", JoinLaunchLabels(tooltipLines, "\n").c_str());
     }
 
-    const int actionButtonCount = isRunning ? 5 : 4;
-    const float actionGroupWidth =
-        iconButtonSize.x * static_cast<float>(actionButtonCount)
-        + actionButtonGap * static_cast<float>(std::max(actionButtonCount - 1, 0));
+    const float actionGroupWidth = iconButtonSize.x * 5.0f + actionButtonGap * 4.0f;
     const auto drawActionButton = [&](const char* icon, const char* id, const char* tooltip, ImVec4 color = ImVec4(0.0f, 0.0f, 0.0f, -1.0f)) {
         return modernVisual
             ? BinderListFlatIconButton(icon, id, tooltip, iconButtonSize, color)
@@ -852,6 +764,8 @@ void BinderModule::Impl::DrawExplorerBindRow(
             ImGui::SetTooltip("%s", ui.Text(UiText::BindFolderDisabledTooltip));
         }
         ImGui::EndDisabled();
+        ImGui::SameLine(0.0f, actionButtonGap);
+        ImGui::Dummy(iconButtonSize);
     } else if (isPaused) {
         if (drawActionButton(ui_icons::Play, "##resume", ui.Text(UiText::Resume), BinderListStyleTokens().running)) {
             ResumeHotkey(index);
@@ -912,15 +826,18 @@ void BinderModule::Impl::DrawExplorerBindRow(
         ImGui::EndPopup();
     }
 
-    if (dropPreviewZone.has_value()) {
-        drawRowDropPreview(*dropPreviewZone);
+    if (showDropPreview) {
+        ImGui::PushClipRect(rowRect.Min, rowRect.Max, true);
+        DrawFolderDropPreview(rowRect, zone);
+        ImGui::PopClipRect();
     }
     ImGui::SetCursorScreenPos(ImVec2(rowRect.Min.x, rowRect.Max.y));
     ImGui::PopID();
 }
 
 void BinderModule::Impl::DrawExplorerKeyboardShortcuts(const bool focused) {
-    if (!focused) {
+    if (!focused || ActiveExplorerDragPayload() || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)
+        || folderInlineEdit.mode != FolderInlineEditMode::None) {
         return;
     }
 
@@ -930,7 +847,7 @@ void BinderModule::Impl::DrawExplorerKeyboardShortcuts(const bool focused) {
         return;
     }
 
-    if (ImGui::GetActiveID() != 0) {
+    if (ImGui::GetActiveID() != 0 || ImGui::GetIO().WantTextInput) {
         return;
     }
 
@@ -938,9 +855,9 @@ void BinderModule::Impl::DrawExplorerKeyboardShortcuts(const bool focused) {
         return;
     }
 
-    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, false)) {
+    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) {
         MoveExplorerSelection(-1);
-    } else if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, false)) {
+    } else if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) {
         MoveExplorerSelection(1);
     } else if (ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
         const int bindIndex = explorerSelection.kind == ExplorerSelectionKind::Bind
@@ -980,59 +897,46 @@ void BinderModule::Impl::DrawExplorerSearchResults() {
     const BinderListVisualStyle& visual = BinderListStyleTokens();
 
     struct SearchResult {
-        std::string categoryId;
-        ExplorerItem item;
-        std::vector<std::string> folderPath;
-        bool categoryOnly = false;
+        const BinderCategory* category;
+        FolderNode* parent;
+        FolderNode* folder;
+        int bindIndex;
+        ImGuiID id;
     };
-
     std::vector<SearchResult> results;
     for (const BinderCategory& category : categories) {
-        const std::wstring hay = binder_tags::FoldUtf8(category.name);
-        if (hay.find(query) != std::wstring::npos) {
-            results.push_back(SearchResult{
-                category.id,
-                ExplorerItem{ ExplorerItemKind::Folder, category.name },
-                {},
-                true,
-            });
+        if (binder_tags::FoldUtf8(category.name).find(query) != std::wstring::npos) {
+            results.push_back({ &category, nullptr, nullptr, -1, ImHashStr(category.id.c_str(), 0, 1) });
         }
     }
-
-    const auto collect = [&](auto&& self, const BinderCategory& category, FolderNode* folder) -> void {
-        const std::vector<std::string> path = FolderPathForDirectory(folder);
-        const std::vector<ExplorerItem>& items = folder ? folder->items : category.rootItems;
+    const auto collect = [&](auto&& self, const BinderCategory& category, FolderNode* parent, const std::string& path) -> void {
+        const std::vector<ExplorerItem>& items = parent ? parent->items : category.rootItems;
         for (const ExplorerItem& item : items) {
             if (item.kind == ExplorerItemKind::Folder) {
-                FolderNode* child = FindFolderByNameInDirectory(category, folder, item.key);
+                FolderNode* child = FindFolderByNameInDirectory(category, parent, item.key);
                 if (!child) {
                     continue;
                 }
-                const std::wstring hay = binder_tags::FoldUtf8(
-                    category.name + " " + child->name + " " + JoinPath(BuildFolderPath(child)));
-                if (hay.find(query) != std::wstring::npos) {
-                    results.push_back(SearchResult{ category.id, item, path, false });
+                const std::string childPath = path.empty() ? child->name : path + '/' + child->name;
+                if (binder_tags::FoldUtf8(category.name + " " + child->name + " " + childPath).find(query) != std::wstring::npos) {
+                    results.push_back({ &category, parent, child, -1, ImHashData(&child->id, sizeof(child->id), 2) });
                 }
-                self(self, category, child);
+                self(self, category, child, childPath);
             } else {
                 const int index = FindHotkeyIndexByOrderId(item.key);
                 if (index < 0) {
                     continue;
                 }
                 const HotkeyEntry& hotkey = hotkeys[static_cast<std::size_t>(index)];
-                if (hotkey.categoryId != category.id) {
-                    continue;
-                }
-                const std::wstring hay = binder_tags::FoldUtf8(
-                    category.name + " " + hotkey.label + " " + hotkey.command + " " + JoinPath(hotkey.folderPath));
-                if (hay.find(query) != std::wstring::npos) {
-                    results.push_back(SearchResult{ category.id, item, path, false });
+                if (hotkey.categoryId == category.id
+                    && binder_tags::FoldUtf8(category.name + " " + hotkey.label + " " + hotkey.command + " " + path).find(query) != std::wstring::npos) {
+                    results.push_back({ &category, parent, nullptr, index, ImHashData(&hotkey.runtimeId, sizeof(hotkey.runtimeId), 3) });
                 }
             }
         }
     };
     for (const BinderCategory& category : categories) {
-        collect(collect, category, nullptr);
+        collect(collect, category, nullptr, {});
     }
 
     if (results.empty()) {
@@ -1042,78 +946,16 @@ void BinderModule::Impl::DrawExplorerSearchResults() {
         return;
     }
 
-    const auto resultBelongsToActiveCategory = [&](const SearchResult& result) {
-        return result.categoryId == ActiveCategory().id;
-    };
-    const auto findResultFolder = [&](const SearchResult& result) -> FolderNode* {
-        if (!resultBelongsToActiveCategory(result) || result.item.kind != ExplorerItemKind::Folder || result.categoryOnly) {
-            return nullptr;
+    const auto openResult = [&](const SearchResult& result) {
+        SelectCategory(result.category->id);
+        bindSearch.clear();
+        if (result.bindIndex >= 0) {
+            OpenFolder(result.parent, true);
+            SelectExplorerBind(result.bindIndex, true);
+            StartEditing(result.bindIndex, false);
+        } else {
+            OpenFolder(result.folder, true);
         }
-        FolderNode* parent = result.folderPath.empty() ? nullptr : FindFolderByPath(ActiveFolders(), result.folderPath);
-        return FindFolderByNameInDirectory(parent, result.item.key);
-    };
-    const auto findResultPathFolder = [&](const SearchResult& result) -> FolderNode* {
-        if (!resultBelongsToActiveCategory(result) || result.folderPath.empty()) {
-            return nullptr;
-        }
-        return FindFolderByPath(ActiveFolders(), result.folderPath);
-    };
-    const auto beginSearchDragSource = [&](const SearchResult& result, const std::string& label) {
-        if (!resultBelongsToActiveCategory(result) || result.categoryOnly) {
-            return;
-        }
-        if (result.item.kind == ExplorerItemKind::Folder) {
-            FolderNode* folder = findResultFolder(result);
-            if (!folder) {
-                return;
-            }
-            if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoDisableHover)) {
-                const int folderId = folder->id;
-                ImGui::SetDragDropPayload(kFolderDragPayload, &folderId, sizeof(folderId));
-                ImGui::TextUnformatted(label.c_str());
-                ImGui::EndDragDropSource();
-            }
-            return;
-        }
-
-        const int index = FindHotkeyIndexByOrderId(result.item.key);
-        if (index < 0 || index >= static_cast<int>(hotkeys.size())) {
-            return;
-        }
-        if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoDisableHover)) {
-            ImGui::SetDragDropPayload(kBindDragPayload, &index, sizeof(index));
-            ImGui::TextUnformatted(label.c_str());
-            ImGui::EndDragDropSource();
-        }
-    };
-    const auto drawPathCell = [&](const SearchResult& result, const std::string& pathText) {
-        const ImVec2 cellPos = ImGui::GetCursorScreenPos();
-        const float cellWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-        const float cellHeight = std::max(ImGui::GetTextLineHeightWithSpacing(), ImGui::GetFrameHeight());
-        const ImRect cellRect(cellPos, ImVec2(cellPos.x + cellWidth, cellPos.y + cellHeight));
-        ImGui::InvisibleButton("##search_path_drop", cellRect.GetSize());
-
-        const float padX = ScaleUi(4.0f);
-        const std::string clipped = EllipsizeText(pathText, std::max(0.0f, cellWidth - padX * 2.0f));
-        ImGui::GetWindowDrawList()->AddText(
-            ImVec2(cellRect.Min.x + padX, cellRect.Min.y + std::floor((cellRect.GetHeight() - ImGui::GetTextLineHeight()) * 0.5f)),
-            ImGui::GetColorU32(visual.faintText),
-            clipped.c_str());
-        if (!ActiveExplorerDragPayload()
-            && clipped != pathText
-            && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-            ImGui::SetTooltip("%s", pathText.c_str());
-        }
-
-        const bool activeTarget = resultBelongsToActiveCategory(result)
-            && (result.folderPath.empty() || findResultPathFolder(result) != nullptr);
-        DrawExplorerDirectoryDropTarget(
-            cellRect,
-            result.folderPath.empty() ? nullptr : findResultPathFolder(result),
-            "explorer_search_path_drop",
-            activeTarget,
-            false,
-            true);
     };
 
     ImGui::PushStyleColor(ImGuiCol_TableHeaderBg, WithAlpha(visual.searchBg, 0.48f));
@@ -1125,75 +967,136 @@ void BinderModule::Impl::DrawExplorerSearchResults() {
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, visual.rowHover);
     ImGui::PushStyleColor(ImGuiCol_HeaderActive, visual.rowSelectedHover);
     if (ImGui::BeginTable(
-            "##binder_explorer_search",
+            "##binder_explorer_search_results",
             2,
             ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_ScrollY,
             ImVec2(0.0f, 0.0f))) {
         ImGui::TableSetupColumn(ui.Text(UiText::ColumnName), ImGuiTableColumnFlags_WidthStretch, 0.70f);
         ImGui::TableSetupColumn(ui.Text(UiText::Folder), ImGuiTableColumnFlags_WidthStretch, 0.30f);
+        ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
-        int row = 0;
-        for (const SearchResult& result : results) {
-            ImGui::PushID(row++);
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            if (result.categoryOnly) {
-                const std::string label = std::string(ui_icons::Folder) + " " + result.item.key;
-                if (ImGui::Selectable(label.c_str(), false, ImGuiSelectableFlags_SpanAvailWidth | ImGuiSelectableFlags_AllowDoubleClick)
-                    && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                    SelectCategory(result.categoryId);
-                    OpenFolder(nullptr, true);
-                    bindSearch.clear();
+
+        ImGuiStorage* storage = ImGui::GetStateStorage();
+        const ImGuiID selectionKey = ImGui::GetID("##selected_search_result");
+        const ImGuiID queryKey = ImGui::GetID("##search_result_query");
+        const int queryHash = static_cast<int>(ImHashData(query.data(), query.size() * sizeof(wchar_t)));
+        if (storage->GetInt(queryKey) != queryHash) {
+            storage->SetInt(queryKey, queryHash);
+            storage->SetInt(selectionKey, 0);
+            ImGui::SetScrollY(0.0f);
+        }
+        ImGuiID selected = static_cast<ImGuiID>(storage->GetInt(selectionKey));
+        int scrollToIndex = -1;
+        const SearchResult* toOpen = nullptr;
+        if (ImGui::IsWindowFocused() && ImGui::GetActiveID() == 0 && !ImGui::GetIO().WantTextInput
+            && !ActiveExplorerDragPayload()
+            && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+            const int move = ImGui::IsKeyPressed(ImGuiKey_UpArrow) ? -1 : ImGui::IsKeyPressed(ImGuiKey_DownArrow) ? 1 : 0;
+            const bool enter = ImGui::IsKeyPressed(ImGuiKey_Enter, false);
+            if (move != 0 || enter) {
+                const auto it = std::find_if(results.begin(), results.end(), [selected](const SearchResult& result) {
+                    return selected == result.id;
+                });
+                if (move != 0) {
+                    const int count = static_cast<int>(results.size());
+                    scrollToIndex = it == results.end()
+                        ? (move > 0 ? 0 : count - 1)
+                        : std::clamp(static_cast<int>(it - results.begin()) + move, 0, count - 1);
+                    selected = results[static_cast<std::size_t>(scrollToIndex)].id;
+                    storage->SetInt(selectionKey, static_cast<int>(selected));
+                } else if (it != results.end()) {
+                    toOpen = &*it;
                 }
-            } else if (result.item.kind == ExplorerItemKind::Folder) {
-                FolderNode* resultFolder = findResultFolder(result);
-                const std::string label = (resultFolder ? FolderIconGlyph(*resultFolder) : std::string(ui_icons::Folder)) + " " + result.item.key;
-                if (ImGui::Selectable(label.c_str(), false, ImGuiSelectableFlags_SpanAvailWidth | ImGuiSelectableFlags_AllowDoubleClick)
-                    && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                    SelectCategory(result.categoryId);
-                    const BinderCategory& category = ActiveCategory();
-                    FolderNode* folder = FindFolderByNameInDirectory(
-                        category,
-                        result.folderPath.empty() ? nullptr : FindFolderByPath(category.folders, result.folderPath),
-                        result.item.key);
-                    if (folder) {
-                        OpenFolder(folder, true);
-                        bindSearch.clear();
+            }
+        }
+
+        const float cellHeight = ImGui::GetFrameHeight();
+        const float rowHeight = cellHeight + ImGui::GetStyle().CellPadding.y * 2.0f;
+        const float padX = ScaleUi(4.0f);
+        const auto drawCellText = [&](const ImRect& cell, const std::string& text, ImVec4 color) {
+            const std::string clipped = EllipsizeText(text, std::max(0.0f, cell.GetWidth() - padX * 2.0f));
+            ImGui::PushClipRect(cell.Min, cell.Max, true);
+            ImGui::GetWindowDrawList()->AddText(
+                ImVec2(cell.Min.x + padX, cell.Min.y + std::floor((cell.GetHeight() - ImGui::GetTextLineHeight()) * 0.5f)),
+                ImGui::GetColorU32(color), clipped.c_str());
+            ImGui::PopClipRect();
+            if (!ActiveExplorerDragPayload() && clipped != text && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip("%s", text.c_str());
+            }
+        };
+        const auto selectResult = [&](const SearchResult& result) {
+            selected = result.id;
+            storage->SetInt(selectionKey, static_cast<int>(selected));
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                toOpen = &result;
+            }
+        };
+
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(results.size()), rowHeight);
+        if (scrollToIndex >= 0) {
+            clipper.IncludeItemByIndex(scrollToIndex);
+        }
+        while (!toOpen && clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd && !toOpen; ++i) {
+                const SearchResult& result = results[static_cast<std::size_t>(i)];
+                const bool inActiveCategory = result.category->id == ActiveCategory().id;
+                const HotkeyEntry* hotkey = result.bindIndex >= 0 ? &hotkeys[static_cast<std::size_t>(result.bindIndex)] : nullptr;
+                ImGui::PushID(static_cast<int>(result.id));
+                ImGui::TableNextRow(ImGuiTableRowFlags_None, rowHeight);
+                if (ImGui::TableSetColumnIndex(0)) {
+                    const ImVec2 pos = ImGui::GetCursorScreenPos();
+                    const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+                    const ImRect cell(pos, ImVec2(pos.x + width, pos.y + cellHeight));
+                    if (ImGui::Selectable("##result", selected == result.id,
+                            ImGuiSelectableFlags_AllowDoubleClick, cell.GetSize())) {
+                        selectResult(result);
+                    }
+                    const std::string label = hotkey ? BindIconGlyph(*hotkey) + " " + BuildBindDisplayLabel(*hotkey)
+                        : result.folder ? FolderIconGlyph(*result.folder) + " " + result.folder->name
+                        : std::string(ui_icons::Folder) + " " + result.category->name;
+                    drawCellText(cell, label, visual.headerText);
+                    if (i == scrollToIndex) {
+                        ScrollExplorerRowIntoView(cell);
+                    }
+                    if (inActiveCategory && (hotkey || (result.folder && CanStartOrContinueFolderDrag(ImGui::GetItemID())))
+                        && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoDisableHover)) {
+                        if (result.folder) {
+                            ImGui::SetDragDropPayload(kFolderDragPayload, &result.folder->id, sizeof(result.folder->id));
+                        } else {
+                            ImGui::SetDragDropPayload(kBindDragPayload, &result.bindIndex, sizeof(result.bindIndex));
+                        }
+                        ImGui::TextUnformatted(label.c_str());
+                        ImGui::EndDragDropSource();
+                    }
+                    if (result.folder) {
+                        DrawExplorerDirectoryDropTarget(
+                            cell, result.folder, "explorer_search_folder_drop", inActiveCategory, false, true);
                     }
                 }
-                const ImRect nameRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-                beginSearchDragSource(result, label);
-                DrawExplorerDirectoryDropTarget(
-                    nameRect,
-                    findResultFolder(result),
-                    "explorer_search_folder_drop",
-                    resultBelongsToActiveCategory(result) && findResultFolder(result) != nullptr,
-                    false,
-                    true);
-            } else {
-                const int index = FindHotkeyIndexByOrderId(result.item.key);
-                const std::string label = index >= 0
-                    ? BindIconGlyph(hotkeys[static_cast<std::size_t>(index)]) + " " + hotkeys[static_cast<std::size_t>(index)].label
-                    : std::string(ui_icons::Keyboard);
-                if (ImGui::Selectable(label.c_str(), false, ImGuiSelectableFlags_SpanAvailWidth | ImGuiSelectableFlags_AllowDoubleClick)
-                    && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && index >= 0) {
-                    SelectCategory(result.categoryId);
-                    SelectExplorerBind(index);
-                    bindSearch.clear();
-                    StartEditing(index, false);
+                if (ImGui::TableSetColumnIndex(1)) {
+                    const ImVec2 pos = ImGui::GetCursorScreenPos();
+                    const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+                    const ImRect cell(pos, ImVec2(pos.x + width, pos.y + cellHeight));
+                    if (ImGui::Selectable("##search_path_drop", selected == result.id,
+                            ImGuiSelectableFlags_AllowDoubleClick, cell.GetSize())) {
+                        selectResult(result);
+                    }
+                    const std::string path = result.parent
+                        ? result.category->name + " / " + JoinPath(BuildFolderPath(result.parent))
+                        : result.category->name;
+                    drawCellText(cell, path, visual.faintText);
+                    DrawExplorerDirectoryDropTarget(
+                        cell, result.parent, "explorer_search_path_drop", inActiveCategory, false, true);
                 }
-                beginSearchDragSource(result, label);
+                ImGui::PopID();
             }
-            ImGui::TableSetColumnIndex(1);
-            const BinderCategory* category = FindCategoryById(result.categoryId);
-            std::string path = category ? category->name : std::string{};
-            if (!result.folderPath.empty()) {
-                path += " / " + JoinPath(result.folderPath);
-            }
-            drawPathCell(result, path);
-            ImGui::PopID();
         }
+        clipper.End();
         ImGui::EndTable();
+        if (toOpen) {
+            openResult(*toOpen);
+        }
     }
     ImGui::PopStyleColor(8);
 }
@@ -1214,7 +1117,9 @@ void BinderModule::Impl::DrawExplorerEmptyAreaContextMenu(const char* popupId) {
 }
 
 void BinderModule::Impl::DrawExplorerDirectory() {
-    const std::vector<ExplorerItem> items = ItemsForFolder(currentFolder);
+    FolderNode* const directory = currentFolder;
+    const std::vector<ExplorerItem>& items = ItemsForFolder(directory);
+    const int itemCount = static_cast<int>(items.size());
 
     UiSettings& ui = UiSettings::Instance();
     const BinderListVisualStyle& visual = BinderListStyleTokens();
@@ -1235,7 +1140,8 @@ void BinderModule::Impl::DrawExplorerDirectory() {
     layout.modernVisual = true;
 
     layout.iconX = start.x;
-    layout.actionsX = std::max(start.x + layout.iconW + minNameWidth + columnGap, start.x + layout.width - layout.actionsW);
+    const float nameWidth = std::min(minNameWidth, std::max(1.0f, layout.width - layout.iconW - layout.actionsW - columnGap));
+    layout.actionsX = std::max(start.x + layout.iconW + nameWidth + columnGap, start.x + layout.width - layout.actionsW);
     layout.nameX = layout.iconX + layout.iconW;
     layout.nameW = std::max(1.0f, layout.actionsX - layout.nameX - columnGap);
 
@@ -1273,178 +1179,71 @@ void BinderModule::Impl::DrawExplorerDirectory() {
 
     ImGui::Dummy(ImVec2(layout.width, layout.headerHeight));
 
-    int rowIndex = 0;
-    for (const ExplorerItem& item : items) {
-        const ImVec2 rowPos = ImGui::GetCursorScreenPos();
-        const ImRect rowRect(rowPos, ImVec2(rowPos.x + layout.width, rowPos.y + layout.rowHeight));
-        bool rowDrawn = false;
-        if (item.kind == ExplorerItemKind::Folder) {
-            if (FolderNode* folder = FindFolderByNameInDirectory(currentFolder, item.key)) {
-                DrawExplorerFolderRow(*folder, rowIndex, layout, rowRect);
-                rowDrawn = true;
-            }
+    ImGuiListClipper clipper;
+    clipper.Begin(itemCount, layout.rowHeight);
+    if (explorerSelectionScrollPending) {
+        const int selectedIndex = FindExplorerSelectionIndex(items, directory);
+        if (selectedIndex >= 0) {
+            clipper.IncludeItemByIndex(selectedIndex);
         } else {
-            const int hotkeyIndex = FindHotkeyIndexByOrderId(item.key);
-            if (hotkeyIndex >= 0) {
-                DrawExplorerBindRow(hotkeyIndex, rowIndex, layout, rowRect);
-                rowDrawn = true;
-            }
+            explorerSelectionScrollPending = false;
         }
-        if (rowDrawn) {
-            ++rowIndex;
+    }
+    while (clipper.Step()) {
+        for (int rowIndex = clipper.DisplayStart; rowIndex < clipper.DisplayEnd; ++rowIndex) {
+            const ExplorerItem& item = items[static_cast<std::size_t>(rowIndex)];
+            const ImVec2 rowPos = ImGui::GetCursorScreenPos();
+            const ImRect rowRect(rowPos, ImVec2(rowPos.x + layout.width, rowPos.y + layout.rowHeight));
+            if (item.kind == ExplorerItemKind::Folder) {
+                if (FolderNode* folder = FindFolderByNameInDirectory(directory, item.key)) {
+                    DrawExplorerFolderRow(*folder, rowIndex, layout, rowRect);
+                }
+            } else {
+                const int index = FindHotkeyIndexByOrderId(item.key);
+                if (index >= 0) {
+                    DrawExplorerBindRow(index, rowIndex, layout, rowRect);
+                }
+            }
+            if (directory != currentFolder || editor.active || static_cast<int>(items.size()) != itemCount) {
+                clipper.End();
+                ImGui::Dummy(ImVec2(0.0f, 0.0f));
+                return;
+            }
+            ImGui::SetCursorScreenPos(ImVec2(rowRect.Min.x, rowRect.Max.y));
         }
     }
 
-    const bool creatingInCurrentFolder =
-        folderInlineEdit.mode == FolderInlineEditMode::Create && folderInlineEdit.parent == currentFolder;
-    if (creatingInCurrentFolder) {
+    const bool creating = folderInlineEdit.mode == FolderInlineEditMode::Create
+        && folderInlineEdit.parent == directory;
+    if (creating) {
         const ImVec2 rowPos = ImGui::GetCursorScreenPos();
         const ImRect rowRect(rowPos, ImVec2(rowPos.x + layout.width, rowPos.y + layout.rowHeight));
-        DrawExplorerInlineFolderEditRow(rowIndex, layout, rowRect);
-        ++rowIndex;
+        DrawExplorerInlineFolderEditRow(static_cast<int>(items.size()), layout, rowRect);
     }
 
-    if (items.empty() && !creatingInCurrentFolder) {
-        const ImVec2 rowPos = ImGui::GetCursorScreenPos();
-        const ImRect emptyRect(rowPos, ImVec2(rowPos.x + layout.width, rowPos.y + layout.rowHeight));
-        const float textY = emptyRect.Min.y + std::floor((layout.rowHeight - ImGui::GetTextLineHeight()) * 0.5f);
-        drawList->AddText(
-            ImVec2(emptyRect.Min.x + ScaleUi(12.0f), textY),
-            ImGui::GetColorU32(visual.faintText),
-            ui.Text(UiText::BinderEmptyFolder));
-        ImGui::SetCursorScreenPos(emptyRect.Min);
-        ImGui::InvisibleButton("##explorer_empty_message_drop", emptyRect.GetSize());
-        const bool emptyMessageHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
-        if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
-            ClearExplorerSelection();
-        }
-        DrawExplorerEmptyAreaContextMenu("##explorer_empty_message_context");
-        std::optional<FolderDropZone> emptyMessagePreview{};
-        if (emptyMessageHovered) {
-            if (const ImGuiPayload* payload = ActiveExplorerDragPayload()) {
-                if (IsExplorerBindDragPayload(payload)) {
-                    emptyMessagePreview = FolderDropZone::Into;
-                } else {
-                    int folderId = 0;
-                    if (TryGetExplorerFolderDragId(payload, folderId)
-                        && CanMoveFolderToExplorerDirectory(folderId, currentFolder, 0)) {
-                        emptyMessagePreview = FolderDropZone::Into;
-                    }
-                }
-            }
-        }
-        if (ImGui::BeginDragDropTarget()) {
-            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kBindDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
-                if (payload->Data != nullptr && payload->DataSize == sizeof(int)) {
-                    emptyMessagePreview = FolderDropZone::Into;
-                    if (payload->IsDelivery()) {
-                        MoveBindToExplorerDirectory(
-                            *static_cast<const int*>(payload->Data),
-                            currentFolder,
-                            0,
-                            "explorer_empty_drop");
-                    }
-                }
-            }
-            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kFolderDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
-                if (payload->Data != nullptr && payload->DataSize == sizeof(int)) {
-                    const int folderId = *static_cast<const int*>(payload->Data);
-                    const bool validTarget = CanMoveFolderToExplorerDirectory(folderId, currentFolder, 0);
-                    if (validTarget) {
-                        emptyMessagePreview = FolderDropZone::Into;
-                    }
-                    if (payload->IsDelivery()) {
-                        if (!validTarget) {
-                            debuglog::WriteError(
-                                "[binder] explorer folder drop rejected id=%d target=empty_message",
-                                folderId);
-                        } else {
-                            MoveFolderToExplorerDirectory(
-                                folderId,
-                                currentFolder,
-                                0,
-                                "explorer_empty_drop",
-                                true);
-                        }
-                    }
-                }
-            }
-            ImGui::EndDragDropTarget();
-        }
-        if (emptyMessagePreview.has_value()) {
-            DrawFolderDropPreview(emptyRect, *emptyMessagePreview);
-        }
-        ImGui::SetCursorScreenPos(ImVec2(emptyRect.Min.x, emptyRect.Max.y));
-    }
-
-    const float remainingHeight = ImGui::GetContentRegionAvail().y;
+    const bool showEmptyMessage = items.empty() && !creating;
     const float bottomSlack = ImGui::GetStyle().ItemSpacing.y + ScaleUi(2.0f);
-    if (remainingHeight > ScaleUi(8.0f) + bottomSlack) {
+    const float availableHeight = ImGui::GetContentRegionAvail().y - bottomSlack;
+    if (showEmptyMessage || availableHeight > ScaleUi(8.0f)) {
         const ImVec2 dropPos = ImGui::GetCursorScreenPos();
-        const float dropHeight = std::max(ScaleUi(8.0f), remainingHeight - bottomSlack);
+        const float dropHeight = showEmptyMessage ? std::max(layout.rowHeight, availableHeight) : availableHeight;
         const ImRect dropRect(dropPos, ImVec2(dropPos.x + layout.width, dropPos.y + dropHeight));
         ImGui::InvisibleButton("##explorer_empty_area_drop", dropRect.GetSize());
-        const bool emptyAreaHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+        const ImGuiID dropId = ImGui::GetItemID();
         if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
             ClearExplorerSelection();
         }
         DrawExplorerEmptyAreaContextMenu("##explorer_empty_area_context");
-        const FolderDropZone emptyAreaZone = items.empty() ? FolderDropZone::Into : FolderDropZone::Before;
-        std::optional<FolderDropZone> emptyAreaPreview{};
-        if (emptyAreaHovered) {
-            if (const ImGuiPayload* payload = ActiveExplorerDragPayload()) {
-                if (IsExplorerBindDragPayload(payload)) {
-                    emptyAreaPreview = emptyAreaZone;
-                } else {
-                    int folderId = 0;
-                    if (TryGetExplorerFolderDragId(payload, folderId)
-                        && CanMoveFolderToExplorerDirectory(folderId, currentFolder, static_cast<int>(items.size()))) {
-                        emptyAreaPreview = emptyAreaZone;
-                    }
-                }
-            }
+        if (showEmptyMessage) {
+            drawList->AddText(
+                ImVec2(dropRect.Min.x + ScaleUi(12.0f),
+                    dropRect.Min.y + std::floor((layout.rowHeight - ImGui::GetTextLineHeight()) * 0.5f)),
+                ImGui::GetColorU32(visual.faintText),
+                ui.Text(UiText::BinderEmptyFolder));
         }
-        if (ImGui::BeginDragDropTarget()) {
-            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kBindDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
-                if (payload->Data != nullptr && payload->DataSize == sizeof(int)) {
-                    emptyAreaPreview = emptyAreaZone;
-                    if (payload->IsDelivery()) {
-                        MoveBindToExplorerDirectory(
-                            *static_cast<const int*>(payload->Data),
-                            currentFolder,
-                            static_cast<int>(items.size()),
-                            "explorer_empty_drop");
-                    }
-                }
-            }
-            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(kFolderDragPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
-                if (payload->Data != nullptr && payload->DataSize == sizeof(int)) {
-                    const int folderId = *static_cast<const int*>(payload->Data);
-                    const bool validTarget =
-                        CanMoveFolderToExplorerDirectory(folderId, currentFolder, static_cast<int>(items.size()));
-                    if (validTarget) {
-                        emptyAreaPreview = emptyAreaZone;
-                    }
-                    if (payload->IsDelivery()) {
-                        if (!validTarget) {
-                            debuglog::WriteError(
-                                "[binder] explorer folder drop rejected id=%d target=empty_area",
-                                folderId);
-                        } else {
-                            MoveFolderToExplorerDirectory(
-                                folderId,
-                                currentFolder,
-                                static_cast<int>(items.size()),
-                                "explorer_empty_drop",
-                                true);
-                        }
-                    }
-                }
-            }
-            ImGui::EndDragDropTarget();
-        }
-        if (emptyAreaPreview.has_value()) {
-            DrawFolderDropPreview(dropRect, *emptyAreaPreview);
+        if (AcceptExplorerListDrop(dropRect, dropId, directory, static_cast<int>(ItemsForFolder(directory).size()),
+                true, "explorer_empty_drop", "explorer_empty_drop")) {
+            DrawFolderDropPreview(dropRect, items.empty() ? FolderDropZone::Into : FolderDropZone::Before);
         }
     }
 
@@ -1459,14 +1258,22 @@ void BinderModule::Impl::DrawExplorerPane() {
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + ScaleUi(2.0f));
 
     const bool searchActive = !Trim(bindSearch).empty();
-    const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)
-        || ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
+    const bool wasEditing = folderInlineEdit.mode != FolderInlineEditMode::None;
     if (searchActive) {
         DrawExplorerSearchResults();
     } else {
-        DrawExplorerDirectory();
+        ImGui::PushID(ActiveCategory().id.c_str());
+        ImGui::PushID(currentFolder ? currentFolder->id : 0);
+        if (ImGui::BeginChild("##binder_explorer_directory", ImVec2(0.0f, 0.0f))) {
+            DrawExplorerDirectory();
+        }
+        ImGui::EndChild();
+        ImGui::PopID();
+        ImGui::PopID();
     }
-    DrawExplorerKeyboardShortcuts(focused);
+    if (!wasEditing && !editor.active) {
+        DrawExplorerKeyboardShortcuts(ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows));
+    }
 
     DrawBindDeletePopup();
 }

@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 class MarkupRenderer {
 public:
@@ -28,6 +29,11 @@ public:
         ImTextureID textureId = 0;
         int width = 0;
         int height = 0;
+    };
+
+    struct PlainLine {
+        int sourceLine = 0;
+        std::string text;
     };
 
     MarkupRenderer();
@@ -52,8 +58,7 @@ public:
         const std::filesystem::path& imageRoot,
         ImageTexture& out);
 
-    static bool HasVisibleContent(std::string_view text);
-    static std::string StripMarkupLine(std::string_view line);
+    static std::vector<PlainLine> PlainLines(std::string_view text);
     static std::string StripMarkup(std::string_view text);
     static bool IsSafeRelativeAssetPath(std::string_view path);
     static std::wstring Utf8ToWide(std::string_view text);

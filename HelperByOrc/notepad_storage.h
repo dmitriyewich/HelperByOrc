@@ -8,6 +8,8 @@
 
 namespace notepadstorage {
 
+inline constexpr int kSchemaVersion = 3;
+
 struct OpenResult {
     jsonutil::JsonObject state{};
     bool global = false;

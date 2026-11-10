@@ -260,6 +260,7 @@ struct HudElement {
     HudElementData data{};
 
     std::string cachedText{};
+    fs::path cachedMarkupImageRoot{};
     std::string cachedImagePath{};
     std::string cachedIconName{};
     std::string cachedIconGlyph{};
@@ -2131,6 +2132,7 @@ struct HudModule::Impl {
 
     void ResetElementRuntimeCache(HudElement& element) const {
         element.cachedText.clear();
+        element.cachedMarkupImageRoot.clear();
         element.cachedImagePath.clear();
         element.cachedIconName.clear();
         element.cachedIconGlyph.clear();
@@ -2347,7 +2349,7 @@ struct HudModule::Impl {
             element.style.fillEnabled = false;
             break;
         case ElementType::TextMarkup:
-            element.data.text = "{8AF7FF}HelperByOrc HUD{FFFFFF}\n#font14{time}";
+            element.data.text = "{8AF7FF}HelperByOrc HUD{FFFFFF}\n#font14 {time}";
             element.style.fillEnabled = false;
             break;
         case ElementType::Image:
@@ -2446,7 +2448,7 @@ struct HudModule::Impl {
         widget.elements.push_back(std::move(box));
 
         HudElement text = MakeElement(ElementType::TextMarkup, UiSettings::Instance().Text(UiText::HudElementMarkup), 12.0f, 12.0f, 296.0f, 72.0f);
-        text.data.text = "{8AF7FF}HelperByOrc HUD{FFFFFF}\n#font14{time}";
+        text.data.text = "{8AF7FF}HelperByOrc HUD{FFFFFF}\n#font14 {time}";
         text.z = 1;
         widget.elements.push_back(std::move(text));
         return widget;
@@ -3267,33 +3269,21 @@ struct HudModule::Impl {
         RestoreSnapshot(next);
     }
 
-    std::string SourceText(HudElement& element, fs::path& imageRoot) {
+    std::string ResolveMarkupSource(HudElement& element) {
         element.noteMissing = false;
-        imageRoot = HudImagesDirectory();
         if (element.data.sourceMode == SourceMode::Inline) {
+            element.cachedMarkupImageRoot = HudImagesDirectory();
             return element.data.text;
         }
-        if (!notepadModule || element.data.noteId.empty()) {
-            element.noteMissing = true;
-            return {};
-        }
         NotepadModule::NoteContent note;
-        if (!notepadModule->TryGetNote(element.data.noteId, note)) {
+        if (!notepadModule || element.data.noteId.empty()
+            || !notepadModule->TryGetNote(element.data.noteId, note)) {
             element.noteMissing = true;
+            element.cachedMarkupImageRoot = HudImagesDirectory();
             return {};
         }
-        imageRoot = notepadModule->ImagesDirectoryPath();
-        return note.text;
-    }
-
-    fs::path ImageRootForElement(HudElement& element) {
-        if (element.type == ElementType::TextMarkup && element.data.sourceMode == SourceMode::NotepadNote && notepadModule) {
-            NotepadModule::NoteContent note;
-            if (notepadModule->TryGetNote(element.data.noteId, note)) {
-                return notepadModule->ImagesDirectoryPath();
-            }
-        }
-        return HudImagesDirectory();
+        element.cachedMarkupImageRoot = notepadModule->ImagesDirectoryPath();
+        return std::move(note.text);
     }
 
     std::string ExpandText(std::string_view source) const {
@@ -3403,12 +3393,10 @@ struct HudModule::Impl {
                 ++lastOverlayStats.expandedElements;
                 element.cachedText = ExpandText(element.data.text);
             } else if (element.type == ElementType::TextMarkup) {
-                fs::path imageRoot;
-                const std::string source = SourceText(element, imageRoot);
-                if (element.data.sourceMode == SourceMode::Inline && TryUseStaticTextCache(element, source)) {
+                const std::string source = ResolveMarkupSource(element);
+                if (TryUseStaticTextCache(element, source)) {
                     continue;
                 }
-                ClearStaticCache(element);
                 ++lastOverlayStats.expandedElements;
                 element.cachedText = ExpandText(source);
             } else if (element.type == ElementType::Image) {
@@ -3623,7 +3611,7 @@ struct HudModule::Impl {
             MarkupRenderer::DrawOptions options{};
             options.wrapText = false;
             options.fontDirectiveScale = scale;
-            renderer.DrawText(element.cachedText, device, ImageRootForElement(element), options);
+            renderer.DrawText(element.cachedText, device, element.cachedMarkupImageRoot, options);
         }
         ImGui::EndChild();
         ImGui::PopStyleVar();
@@ -4577,10 +4565,7 @@ struct HudModule::Impl {
             element.data.sourceMode = SourceMode::NotepadNote;
             break;
         }
-        element.cachedText.clear();
-        element.cachedStaticSource.clear();
-        element.cachedCoarseClockUntilMs = 0;
-        element.cachedStaticValueReady = false;
+        ResetElementRuntimeCache(element);
         MarkChanged();
     }
 

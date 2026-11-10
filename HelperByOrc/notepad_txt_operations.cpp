@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include "debug_log.h"
+#include "notepad_builtin_instruction.h"
 
 #include <algorithm>
 #include <chrono>
@@ -102,7 +103,10 @@ bool IsExcludedTopLevelPath(const fs::path& relative) {
 
 bool IsReservedWindowsName(std::wstring_view component) {
     const std::size_t dot = component.find(L'.');
-    const std::wstring_view stem = component.substr(0, dot);
+    std::wstring_view stem = component.substr(0, dot);
+    while (!stem.empty() && stem.back() == L' ') {
+        stem.remove_suffix(1);
+    }
     if (EqualsOrdinalInsensitive(stem, L"CON")
         || EqualsOrdinalInsensitive(stem, L"PRN")
         || EqualsOrdinalInsensitive(stem, L"AUX")
@@ -113,8 +117,7 @@ bool IsReservedWindowsName(std::wstring_view component) {
     if (stem.size() == 4
         && (EqualsOrdinalInsensitive(stem.substr(0, 3), L"COM")
             || EqualsOrdinalInsensitive(stem.substr(0, 3), L"LPT"))
-        && stem[3] >= L'1'
-        && stem[3] <= L'9') {
+        && std::wstring_view(L"123456789\u00B9\u00B2\u00B3").find(stem[3]) != std::wstring_view::npos) {
         return true;
     }
     return false;
@@ -149,7 +152,8 @@ bool IsSafeRelativeTxtPath(std::string_view relativeUtf8, fs::path& relative) {
     relative = rawRelative.lexically_normal();
     if (relative.empty() || relative.is_absolute() || relative.has_root_path()
         || !EqualsOrdinalInsensitive(relative.extension().wstring(), L".txt")
-        || IsExcludedTopLevelPath(relative)) {
+        || IsExcludedTopLevelPath(relative)
+        || (!relative.has_parent_path() && notepadbuiltin::IsInstructionSource(relative.wstring()))) {
         return false;
     }
     return true;
@@ -168,6 +172,10 @@ bool ResolveSafeTxtPath(
     unsigned long& error) {
     if (!IsSafeRelativeTxtPath(relativeUtf8, relative)) {
         error = ERROR_INVALID_NAME;
+        return false;
+    }
+    if (HasReparsePoint(root)) {
+        error = ERROR_REPARSE_TAG_INVALID;
         return false;
     }
     absolute = (root / relative).lexically_normal();
@@ -252,16 +260,26 @@ bool ReadAll(HANDLE file, std::uint64_t size, std::string& bytes, unsigned long&
     return true;
 }
 
-bool ReadSnapshot(const fs::path& absolute, std::string relativePath, FileSnapshot& snapshot, unsigned long& error) {
+struct StagedContent {
+    std::string_view bytes;
+    TextFormat format;
+};
+
+bool ReadSnapshot(
+    const fs::path& absolute,
+    std::string relativePath,
+    FileSnapshot& snapshot,
+    unsigned long& error,
+    const StagedContent* staged = nullptr) {
     snapshot = {};
     snapshot.relativePath = std::move(relativePath);
     HANDLE file = CreateFileW(
         absolute.c_str(),
         GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_FLAG_OPEN_REPARSE_POINT,
         nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         error = GetLastError();
@@ -277,27 +295,49 @@ bool ReadSnapshot(const fs::path& absolute, std::string relativePath, FileSnapsh
         CloseHandle(file);
         return false;
     }
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        error = ERROR_REPARSE_TAG_INVALID;
+        snapshot.status = FileStatus::ReadError;
+        snapshot.error = error;
+        CloseHandle(file);
+        return false;
+    }
     snapshot.version.size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
     snapshot.version.lastWriteTime = FileTimeToUint64(info.ftLastWriteTime);
     snapshot.version.identity = FileIdentity(info);
-    std::string bytes;
-    if (!ReadAll(file, snapshot.version.size, bytes, error)) {
+    std::string onDisk;
+    if (!staged && !ReadAll(file, snapshot.version.size, onDisk, error)) {
         snapshot.status = error == ERROR_FILE_TOO_LARGE ? FileStatus::TooLarge : FileStatus::ReadError;
         snapshot.error = error;
         CloseHandle(file);
         return false;
     }
     CloseHandle(file);
+    if (staged && staged->bytes.size() != snapshot.version.size) {
+        error = ERROR_RETRY;
+        snapshot.status = FileStatus::ReadError;
+        snapshot.error = error;
+        return false;
+    }
+    const std::string_view bytes = staged ? staged->bytes : std::string_view(onDisk);
     snapshot.version.contentHash = HashBytes(bytes);
-    if (!DecodeTextBytes(bytes, snapshot.text, snapshot.format)) {
+    const bool preferCp1251 = staged && staged->format.encoding == TextEncoding::Cp1251;
+    if (!DecodeTextBytes(bytes, snapshot.text, snapshot.format, preferCp1251)) {
         error = ERROR_NO_UNICODE_TRANSLATION;
         snapshot.status = FileStatus::DecodeError;
         snapshot.error = error;
         return false;
     }
+    if (staged) {
+        snapshot.format = staged->format;
+    }
     snapshot.status = FileStatus::Ready;
     error = ERROR_SUCCESS;
     return true;
+}
+
+bool HasVersion(const FileSnapshot& snapshot) {
+    return snapshot.status != FileStatus::ReadError && !snapshot.version.identity.empty();
 }
 
 bool SameExpectedVersion(const FileVersion& expected, const FileVersion& current) {
@@ -317,11 +357,7 @@ bool EnsureTargetDirectory(const fs::path& root, const fs::path& target, unsigne
         error = static_cast<unsigned long>(createError.value());
         return false;
     }
-    fs::path relative = fs::relative(target.parent_path(), root, createError);
-    if (createError) {
-        error = static_cast<unsigned long>(createError.value());
-        return false;
-    }
+    const fs::path relative = target.parent_path().lexically_relative(root);
     fs::path current = root;
     for (const fs::path& component : relative) {
         current /= component;
@@ -353,7 +389,7 @@ bool WriteAll(HANDLE file, std::string_view bytes, unsigned long& error) {
 
 fs::path TemporarySibling(const fs::path& target, std::uint64_t requestId, std::size_t index, const wchar_t* suffix) {
     return target.parent_path()
-        / (target.filename().wstring() + L".hbo-" + std::to_wstring(GetCurrentProcessId()) + L"-"
+        / (L".hbo-" + std::to_wstring(GetCurrentProcessId()) + L"-"
             + std::to_wstring(requestId) + L"-" + std::to_wstring(index) + suffix);
 }
 
@@ -384,7 +420,10 @@ bool MovePathSafely(
         return true;
     }
     error = GetLastError();
-    MoveFileExW(temporary.c_str(), source.c_str(), MOVEFILE_WRITE_THROUGH);
+    if (!MoveFileExW(temporary.c_str(), source.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        debuglog::WriteError("[notepad][txt] case rename rollback failed staged=%ls source=%ls error=%lu",
+            temporary.c_str(), source.c_str(), GetLastError());
+    }
     return false;
 }
 
@@ -423,21 +462,8 @@ OperationResult ProcessWrite(const fs::path& root, const Request& request) {
     const DWORD attributes = GetFileAttributesW(target.c_str());
     const bool exists = attributes != INVALID_FILE_ATTRIBUTES;
     const DWORD attributeError = exists ? ERROR_SUCCESS : GetLastError();
-    if (exists) {
-        FileSnapshot current;
-        if (!ReadSnapshot(target, write.relativePath, current, item.error)) {
-            result.items.push_back(std::move(item));
-            return result;
-        }
-        if (!SameExpectedVersion(write.expectedVersion, current.version)) {
-            item.conflict = true;
-            item.error = ERROR_REVISION_MISMATCH;
-            item.snapshot = std::move(current);
-            result.items.push_back(std::move(item));
-            return result;
-        }
-        item.snapshot = std::move(current);
-    } else if (!write.allowCreate || (attributeError != ERROR_FILE_NOT_FOUND && attributeError != ERROR_PATH_NOT_FOUND)) {
+    if (!exists && (!write.allowCreate
+        || (attributeError != ERROR_FILE_NOT_FOUND && attributeError != ERROR_PATH_NOT_FOUND))) {
         item.error = attributeError;
         result.items.push_back(std::move(item));
         return result;
@@ -465,7 +491,7 @@ OperationResult ProcessWrite(const fs::path& root, const Request& request) {
         0,
         nullptr,
         CREATE_NEW,
-        FILE_ATTRIBUTE_TEMPORARY,
+        FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         item.error = GetLastError();
@@ -482,17 +508,42 @@ OperationResult ProcessWrite(const fs::path& root, const Request& request) {
         result.items.push_back(std::move(item));
         return result;
     }
-    const DWORD moveFlags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
-    if (!MoveFileExW(temporary.c_str(), target.c_str(), moveFlags)) {
-        item.error = GetLastError();
+    FileSnapshot written;
+    const StagedContent staged{ bytes, write.format };
+    if (!ReadSnapshot(temporary, write.relativePath, written, item.error, &staged)) {
         DeleteFileW(temporary.c_str());
         result.items.push_back(std::move(item));
         return result;
     }
-    if (!ReadSnapshot(target, write.relativePath, item.snapshot, item.error)) {
+    if (exists) {
+        FileSnapshot current;
+        const bool readable = ReadSnapshot(target, write.relativePath, current, item.error);
+        if (HasVersion(current) && !SameExpectedVersion(write.expectedVersion, current.version)) {
+            item.conflict = true;
+            item.error = ERROR_REVISION_MISMATCH;
+            item.snapshot = std::move(current);
+        }
+        if (!readable || item.conflict) {
+            DeleteFileW(temporary.c_str());
+            result.items.push_back(std::move(item));
+            return result;
+        }
+    }
+    const DWORD moveFlags = MOVEFILE_WRITE_THROUGH | (exists ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (!MoveFileExW(temporary.c_str(), target.c_str(), moveFlags)) {
+        item.error = GetLastError();
+        DeleteFileW(temporary.c_str());
+        if (!exists && (item.error == ERROR_ALREADY_EXISTS || item.error == ERROR_FILE_EXISTS)) {
+            unsigned long readError = ERROR_SUCCESS;
+            if (ReadSnapshot(target, write.relativePath, item.snapshot, readError)) {
+                item.conflict = true;
+                item.error = ERROR_REVISION_MISMATCH;
+            }
+        }
         result.items.push_back(std::move(item));
         return result;
     }
+    item.snapshot = std::move(written);
     item.success = true;
     result.success = true;
     result.items.push_back(std::move(item));
@@ -505,10 +556,14 @@ OperationResult ProcessMove(const fs::path& root, const Request& request) {
         MoveItem input{};
         fs::path source{};
         fs::path target{};
+        FileSnapshot snapshot{};
     };
     std::vector<PreparedMove> prepared;
     prepared.reserve(request.moves.size());
-    std::set<std::wstring> targetKeys;
+    const auto compareTargetPaths = [](const std::wstring& lhs, const std::wstring& rhs) {
+        return CompareStringOrdinal(lhs.c_str(), -1, rhs.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    };
+    std::set<std::wstring, decltype(compareTargetPaths)> targetKeys;
     for (const MoveItem& move : request.moves) {
         OperationItemResult item;
         item.token = move.token;
@@ -524,9 +579,9 @@ OperationResult ProcessMove(const fs::path& root, const Request& request) {
             return result;
         }
         FileSnapshot current;
-        if (!ReadSnapshot(source, move.sourceRelativePath, current, item.error)
-            || !SameExpectedVersion(move.expectedVersion, current.version)) {
-            item.conflict = item.error == ERROR_SUCCESS;
+        ReadSnapshot(source, move.sourceRelativePath, current, item.error);
+        if (!HasVersion(current) || !SameExpectedVersion(move.expectedVersion, current.version)) {
+            item.conflict = HasVersion(current);
             if (item.conflict) {
                 item.error = ERROR_REVISION_MISMATCH;
                 item.snapshot = std::move(current);
@@ -534,9 +589,7 @@ OperationResult ProcessMove(const fs::path& root, const Request& request) {
             result.items.push_back(std::move(item));
             return result;
         }
-        std::wstring targetKey = target.lexically_normal().wstring();
-        std::transform(targetKey.begin(), targetKey.end(), targetKey.begin(), towlower);
-        if (!targetKeys.insert(targetKey).second) {
+        if (!targetKeys.insert(target.wstring()).second) {
             item.error = ERROR_ALREADY_EXISTS;
             result.items.push_back(std::move(item));
             return result;
@@ -552,7 +605,7 @@ OperationResult ProcessMove(const fs::path& root, const Request& request) {
             result.items.push_back(std::move(item));
             return result;
         }
-        prepared.push_back({ move, source, target });
+        prepared.push_back({ move, source, target, std::move(current) });
     }
 
     std::size_t moved = 0;
@@ -566,12 +619,15 @@ OperationResult ProcessMove(const fs::path& root, const Request& request) {
                 error)) {
             for (std::size_t rollback = moved; rollback > 0; --rollback) {
                 unsigned long rollbackError = ERROR_SUCCESS;
-                MovePathSafely(
+                if (!MovePathSafely(
                     prepared[rollback - 1].target,
                     prepared[rollback - 1].source,
                     request.id,
                     prepared.size() + rollback,
-                    rollbackError);
+                    rollbackError)) {
+                    debuglog::WriteError("[notepad][txt] move rollback failed source=%ls target=%ls error=%lu",
+                        prepared[rollback - 1].target.c_str(), prepared[rollback - 1].source.c_str(), rollbackError);
+                }
             }
             OperationItemResult item;
             item.token = prepared[moved].input.token;
@@ -584,16 +640,14 @@ OperationResult ProcessMove(const fs::path& root, const Request& request) {
     }
 
     result.success = true;
-    for (const PreparedMove& move : prepared) {
+    for (PreparedMove& move : prepared) {
         OperationItemResult item;
         item.token = move.input.token;
         item.sourceRelativePath = move.input.sourceRelativePath;
         item.targetRelativePath = move.input.targetRelativePath;
-        if (!ReadSnapshot(move.target, move.input.targetRelativePath, item.snapshot, item.error)) {
-            result.success = false;
-        } else {
-            item.success = true;
-        }
+        item.snapshot = std::move(move.snapshot);
+        item.snapshot.relativePath = item.targetRelativePath;
+        item.success = true;
         result.items.push_back(std::move(item));
     }
     return result;
@@ -620,9 +674,9 @@ OperationResult ProcessDelete(const fs::path& root, const Request& request) {
             return result;
         }
         FileSnapshot current;
-        if (!ReadSnapshot(source, remove.relativePath, current, item.error)
-            || !SameExpectedVersion(remove.expectedVersion, current.version)) {
-            item.conflict = item.error == ERROR_SUCCESS;
+        ReadSnapshot(source, remove.relativePath, current, item.error);
+        if (!HasVersion(current) || !SameExpectedVersion(remove.expectedVersion, current.version)) {
+            item.conflict = HasVersion(current);
             if (item.conflict) {
                 item.error = ERROR_REVISION_MISMATCH;
                 item.snapshot = std::move(current);
@@ -638,10 +692,13 @@ OperationResult ProcessDelete(const fs::path& root, const Request& request) {
         if (!MoveFileExW(prepared[renamed].source.c_str(), prepared[renamed].temporary.c_str(), MOVEFILE_WRITE_THROUGH)) {
             const DWORD error = GetLastError();
             for (std::size_t rollback = renamed; rollback > 0; --rollback) {
-                MoveFileExW(
+                if (!MoveFileExW(
                     prepared[rollback - 1].temporary.c_str(),
                     prepared[rollback - 1].source.c_str(),
-                    MOVEFILE_WRITE_THROUGH);
+                    MOVEFILE_WRITE_THROUGH)) {
+                    debuglog::WriteError("[notepad][txt] delete rollback failed staged=%ls source=%ls error=%lu",
+                        prepared[rollback - 1].temporary.c_str(), prepared[rollback - 1].source.c_str(), GetLastError());
+                }
             }
             OperationItemResult item;
             item.token = prepared[renamed].input.token;
@@ -659,7 +716,10 @@ OperationResult ProcessDelete(const fs::path& root, const Request& request) {
         item.sourceRelativePath = remove.input.relativePath;
         if (!DeleteFileW(remove.temporary.c_str())) {
             item.error = GetLastError();
-            MoveFileExW(remove.temporary.c_str(), remove.source.c_str(), MOVEFILE_WRITE_THROUGH);
+            if (!MoveFileExW(remove.temporary.c_str(), remove.source.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                debuglog::WriteError("[notepad][txt] delete rollback failed staged=%ls source=%ls error=%lu",
+                    remove.temporary.c_str(), remove.source.c_str(), GetLastError());
+            }
             result.success = false;
         } else {
             item.success = true;

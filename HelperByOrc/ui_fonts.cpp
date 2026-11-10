@@ -166,6 +166,39 @@ bool MergeFontAwesomeIcons(ImGuiIO& io, ImFont* targetFont) {
     return true;
 }
 
+void MergeTextSymbols(ImGuiIO& io, ImFont* targetFont) {
+    constexpr const char* path = "C:\\Windows\\Fonts\\seguisym.ttf";
+    if (!targetFont || !FileExists(path)) {
+        return;
+    }
+
+    static constexpr ImWchar ranges[] = {
+        0x2003, 0x2003, // em space
+        0x266B, 0x266B, // beamed eighth notes
+        0x27A5, 0x27A5, // arrow used in note examples
+        0x1F46E, 0x1F46E, // police officer
+        0x1F691, 0x1F691, // ambulance
+        0,
+    };
+    // Dynamic atlases use exclusions to restrict a merged font source.
+    static constexpr ImWchar exclusions[] = {
+        0x0001, 0x2002,
+        0x2004, 0x266A,
+        0x266C, 0x27A4,
+        0x27A6, 0x1F46D,
+        0x1F46F, 0x1F690,
+        0x1F692, IM_UNICODE_CODEPOINT_MAX,
+        0,
+    };
+    ImFontConfig config{};
+    config.MergeMode = true;
+    config.DstFont = targetFont;
+    config.GlyphExcludeRanges = exclusions;
+    if (!io.Fonts->AddFontFromFileTTF(path, kDefaultFontSize, &config, ranges)) {
+        debuglog::WriteError("[ui][font] failed to merge text symbols");
+    }
+}
+
 ImFont* LoadBoldRole(
     ImGuiIO& io,
     const FontFamilyDefinition& family,
@@ -255,6 +288,7 @@ bool TryLoadFamily(ImGuiIO& io, const FontFamilyDefinition& family, ImFontConfig
     g_activeFont = regular;
     g_activeRegularFontPath = family.regular.path;
     MergeFontAwesomeIcons(io, regular);
+    MergeTextSymbols(io, regular);
     g_activeBoldFont = LoadBoldRole(
         io,
         family,
@@ -306,6 +340,7 @@ bool LoadRequestedFontFamily(ImGuiIO& io, const char* reason) {
         g_activeFamily = FontFamily::Tahoma;
         g_activeIsFallback = true;
         MergeFontAwesomeIcons(io, g_activeFont);
+        MergeTextSymbols(io, g_activeFont);
         debuglog::WriteError("[ui][font] failed to load selectable Windows fonts, using ImGui default");
     }
 
