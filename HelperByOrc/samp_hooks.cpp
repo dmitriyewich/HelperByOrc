@@ -296,16 +296,6 @@ std::string FormatCodeBytes(std::uintptr_t address, std::size_t count, HMODULE e
     return result;
 }
 
-struct OutgoingInputTransformScope {
-    OutgoingInputTransformScope() {
-        SampHooks::PushOutgoingInputTransform();
-    }
-
-    ~OutgoingInputTransformScope() {
-        SampHooks::PopOutgoingInputTransform();
-    }
-};
-
 bool HasMouseButtonMask(std::uint8_t mask, SampHooks::MouseButtonMask bit) {
     return (mask & static_cast<std::uint8_t>(bit)) != 0;
 }
@@ -701,8 +691,8 @@ void __fastcall SampHooks::InputSendDetour(std::uintptr_t self, void* edx, const
     }
 
     if (SampHooks::self_ && SampHooks::self_->inputSendOriginal_) {
-        const OutgoingInputTransformScope scope;
-        SampHooks::self_->inputSendOriginal_(self, forwardedText);
+        const OutgoingInputTransformScope scope(textUtf8);
+        CallOutgoingInputOriginal(SampHooks::self_->inputSendOriginal_, self, forwardedText, scope);
     }
 }
 
@@ -730,8 +720,8 @@ void __fastcall SampHooks::InputSendSayDetour(std::uintptr_t self, void* edx, co
     }
 
     if (SampHooks::self_ && SampHooks::self_->inputSendSayOriginal_) {
-        const OutgoingInputTransformScope scope;
-        SampHooks::self_->inputSendSayOriginal_(self, forwardedText);
+        const OutgoingInputTransformScope scope(textUtf8);
+        CallOutgoingInputOriginal(SampHooks::self_->inputSendSayOriginal_, self, forwardedText, scope);
     }
 }
 
@@ -948,16 +938,47 @@ bool SampHooks::CallChatAddEntry(
     return failure.code == 0;
 }
 
-bool SampHooks::IsOutgoingInputTransformActive() {
-    return outgoingInputTransformDepth_ > 0;
+bool SampHooks::IsOutgoingInputTransformActive(std::string_view text, SampCallOrigin origin, bool inputHook) {
+    const OutgoingInputTransformScope* active = outgoingInputTransform_;
+    if (!active || (inputHook && !active->preparedInput_)) {
+        return false;
+    }
+    const bool native = origin == SampCallOrigin::Samp || origin == SampCallOrigin::HelperByOrc;
+    if (!inputHook && !active->preparedInput_ && native) {
+        // The native CInput sender may truncate before writing the RPC.
+        return true;
+    }
+    if (text == active->text_ || (active->preparedInput_ && native && active->text_.starts_with(text))) {
+        return true;
+    }
+    if (text.find_first_of("{[") == std::string_view::npos) {
+        return false;
+    }
+    const std::string gameText = textencoding::Utf8ToGame(text);
+    const std::string preparedGameText = textencoding::Utf8ToGame(active->text_);
+    return gameText == preparedGameText
+        || (active->preparedInput_ && native && preparedGameText.starts_with(gameText));
 }
 
-void SampHooks::PushOutgoingInputTransform() {
-    ++outgoingInputTransformDepth_;
+SampHooks::OutgoingInputTransformScope::OutgoingInputTransformScope(std::string_view text, bool preparedInput)
+    : previous_(outgoingInputTransform_), text_(text), preparedInput_(preparedInput) {
+    outgoingInputTransform_ = this;
 }
 
-void SampHooks::PopOutgoingInputTransform() {
-    --outgoingInputTransformDepth_;
+SampHooks::OutgoingInputTransformScope::~OutgoingInputTransformScope() {
+    outgoingInputTransform_ = previous_;
+}
+
+void SampHooks::CallOutgoingInputOriginal(
+    CInputSendFn original,
+    std::uintptr_t self,
+    const char* text,
+    const OutgoingInputTransformScope& scope) {
+    __try {
+        original(self, text);
+    } __finally {
+        outgoingInputTransform_ = scope.previous_;
+    }
 }
 
 const std::string& SampHooks::statusText() const {

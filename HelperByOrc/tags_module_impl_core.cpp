@@ -48,6 +48,7 @@ void TagsModule::Impl::OnProcessAttach() {
 void TagsModule::Impl::Shutdown() {
     debuglog::WriteInfo("TagsModule::Shutdown begin");
     if (!reloadingConfig_) {
+        evaluationThreadId_.store(0, std::memory_order_relaxed);
         codevars::Runtime::Instance().Shutdown();
     }
     for (ActiveVirtualKeyHold& hold : activeVirtualKeyHolds_) {

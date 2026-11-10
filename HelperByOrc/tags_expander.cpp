@@ -8,6 +8,19 @@
 namespace {
 
 constexpr std::string_view kCursorFunctionSentinelPrefix = "__helperbyorc_cursor_fn$";
+thread_local bool g_pureCodeEvaluation = false;
+
+class PureCodeEvaluationScope {
+public:
+    explicit PureCodeEvaluationScope(bool allowSideEffects) : previous_(g_pureCodeEvaluation) {
+        g_pureCodeEvaluation |= !allowSideEffects;
+    }
+
+    ~PureCodeEvaluationScope() { g_pureCodeEvaluation = previous_; }
+
+private:
+    bool previous_;
+};
 
 int Utf16CodeUnitLength(std::string_view utf8Text) {
     if (utf8Text.empty()) {
@@ -25,18 +38,18 @@ int Utf16CodeUnitLength(std::string_view utf8Text) {
 }
 
 double TagsPerfNowMs() {
-    static LARGE_INTEGER frequency{};
-    static bool initialized = false;
-    if (!initialized) {
-        if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) {
-            frequency.QuadPart = 1;
-        }
-        initialized = true;
+    static const double msPerCount = [] {
+        LARGE_INTEGER frequency{};
+        return QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0
+            ? 1000.0 / static_cast<double>(frequency.QuadPart) : 0.0;
+    }();
+    if (msPerCount == 0.0) {
+        return static_cast<double>(GetTickCount64());
     }
 
     LARGE_INTEGER counter{};
     QueryPerformanceCounter(&counter);
-    return static_cast<double>(counter.QuadPart) * 1000.0 / static_cast<double>(frequency.QuadPart);
+    return static_cast<double>(counter.QuadPart) * msPerCount;
 }
 
 std::string_view NormalizeTagNameView(std::string_view value, std::string& storage) {
@@ -91,18 +104,6 @@ bool MightContainWaitIfTag(std::string_view text) {
         ++position;
     }
     return false;
-}
-
-bool IsSampColorLiteralName(std::string_view name) {
-    if (name.size() != 6 && name.size() != 8) {
-        return false;
-    }
-    for (const unsigned char ch : name) {
-        if (std::isxdigit(ch) == 0) {
-            return false;
-        }
-    }
-    return true;
 }
 
 } // namespace
@@ -519,11 +520,6 @@ void TagsModule::Impl::MaybeLogExternalTagPerf(std::uint64_t nowMs) const {
         ExpandExternalTagsEnabled() ? 1 : 0);
 }
 
-std::optional<std::string> TagsModule::Impl::ResolveSimpleTag(std::string_view name, const EvaluationContext& context) const {
-    std::string normalizedStorage;
-    return ResolveSimpleTagNormalized(NormalizeTagNameView(name, normalizedStorage), context, nullptr);
-}
-
 std::optional<std::string> TagsModule::Impl::ResolveSimpleTagNormalized(
     std::string_view normalizedName,
     const EvaluationContext& context,
@@ -556,6 +552,7 @@ std::optional<std::string> TagsModule::Impl::ResolveSimpleTagNormalized(
 
     bool action = false;
     const double resolverBeginMs = telemetryEnabled ? TagsPerfNowMs() : 0.0;
+    const PureCodeEvaluationScope pureScope(context.allowSideEffects);
     const std::optional<std::string> codeValue = codevars::Runtime::Instance().Resolve(
         codevars::VariableKind::Simple,
         normalizedName,
@@ -589,6 +586,11 @@ std::optional<std::string> TagsModule::Impl::ResolveFunctionTag(
     const bool telemetryEnabled = trace && trace->telemetryEnabled;
     if (const TagEntry* entry = tagRegistry_.Find(TagKind::Function, name);
         entry && entry->functionResolver) {
+        // The CEF getters can also read their cached values without issuing a query.
+        if (!context.allowSideEffects && entry->action
+            && name != "arzdialoggetinputtext" && name != "arzdialoggetlistitem") {
+            return std::string();
+        }
         if (telemetryEnabled) {
             const bool action = entry->action;
             if (action) {
@@ -632,6 +634,9 @@ std::optional<std::string> TagsModule::Impl::ResolveFunctionTag(
         }
 
         const std::string expandedParam = ExpandTextRecursive(param, context, depth + 1, trace);
+        if (context.allowSideEffects && CurrentDispatchCannotContinue(context.runningBindRuntimeId)) {
+            return std::string();
+        }
         const double resolverBeginMs = telemetryEnabled ? TagsPerfNowMs() : 0.0;
         resolved = entry->functionResolver(*this, expandedParam, context, depth);
         if (telemetryEnabled) {
@@ -650,6 +655,7 @@ std::optional<std::string> TagsModule::Impl::ResolveFunctionTag(
         TagExpansionTrace* trace = nullptr;
     };
     const DeferredExpansion deferredExpansion{this, param, &context, depth, trace};
+    const PureCodeEvaluationScope pureScope(context.allowSideEffects);
     const std::optional<std::string> codeValue = codevars::Runtime::Instance().Resolve(
         codevars::VariableKind::Function,
         name,
@@ -659,13 +665,18 @@ std::optional<std::string> TagsModule::Impl::ResolveFunctionTag(
         &action,
         codevars::DeferredParameter{
             &deferredExpansion,
-            [](const void* rawContext) {
+            [](const void* rawContext) -> std::optional<std::string> {
                 const auto& deferred = *static_cast<const DeferredExpansion*>(rawContext);
-                return deferred.module->ExpandTextRecursive(
+                std::string parameter = deferred.module->ExpandTextRecursive(
                     deferred.parameter,
                     *deferred.context,
                     deferred.depth + 1,
                     deferred.trace);
+                if (deferred.context->allowSideEffects
+                    && deferred.module->CurrentDispatchCannotContinue(deferred.context->runningBindRuntimeId)) {
+                    return std::nullopt;
+                }
+                return parameter;
             },
         });
     if (codeValue.has_value()) {
@@ -701,10 +712,24 @@ std::string TagsModule::Impl::ExpandSimpleTags(
         }
 
         output.append(text.substr(pos, start - pos));
-        const std::size_t end = text.find('}', start + 1);
+        const std::size_t end = text.find_first_of("{}", start + 1);
         if (end == std::string_view::npos) {
             output.append(text.substr(start));
             break;
+        }
+        if (text[end] == '{') {
+            if (end == start + 1) {
+                const std::size_t close = text.find_first_of("{}", end + 1);
+                if (close != std::string_view::npos && text[close] == '}'
+                    && close + 1 < text.size() && text[close + 1] == '}') {
+                    output.append(text.substr(start, close + 2 - start));
+                    pos = close + 2;
+                    continue;
+                }
+            }
+            output.append(text.substr(start, end - start));
+            pos = end;
+            continue;
         }
 
         const std::string_view name = text.substr(start + 1, end - start - 1);
@@ -731,7 +756,7 @@ std::string TagsModule::Impl::ExpandSimpleTags(
             continue;
         }
 
-        if (IsSampColorLiteralName(name)) {
+        if (textencoding::IsSampColorName(name)) {
             output.append(text.substr(start, end - start + 1));
             pos = end + 1;
             continue;
@@ -828,7 +853,7 @@ std::string TagsModule::Impl::ExpandFunctionTags(
                 output.append(text.substr(start, openParen - start + 1));
             }
             pos = openParen + 1;
-            if (CurrentDispatchCannotContinue(context.runningBindRuntimeId)) {
+            if (context.allowSideEffects && CurrentDispatchCannotContinue(context.runningBindRuntimeId)) {
                 break;
             }
             continue;
@@ -855,7 +880,7 @@ std::string TagsModule::Impl::ExpandFunctionTags(
                 }
                 continue;
             }
-            if (ch == '\'' || ch == '"') {
+            if (IsTagParameterQuote(text, cursor)) {
                 quote = ch;
             } else if (ch == '(') {
                 ++parenDepth;
@@ -867,9 +892,14 @@ std::string TagsModule::Impl::ExpandFunctionTags(
             }
         }
 
-        if (cursor >= text.size() || cursor + 1 >= text.size() || text[cursor + 1] != ']') {
+        if (cursor >= text.size()) {
             output.append(text.substr(start));
             break;
+        }
+        if (cursor + 1 >= text.size() || text[cursor + 1] != ']') {
+            output.append(text.substr(start, cursor + 1 - start));
+            pos = cursor + 1;
+            continue;
         }
 
         const std::string_view name = text.substr(start + 1, nameEnd - start - 1);
@@ -877,7 +907,16 @@ std::string TagsModule::Impl::ExpandFunctionTags(
         std::string normalizedStorage;
         const std::string_view normalizedName = NormalizeTagNameView(name, normalizedStorage);
         if (waitIfOnly && normalizedName != "waitif") {
-            output.append(text.substr(start, cursor - start + 2));
+            if (normalizedName == "ifandor" && depth < kRecursionLimit && MightContainWaitIfTag(rawParam)) {
+                if (const auto branch = SelectIfAndOrBranch(rawParam, context, depth)) {
+                    output += ExpandFunctionTags(*branch, context, depth + 1, trace, true);
+                }
+                if (CurrentDispatchCannotContinue(context.runningBindRuntimeId)) {
+                    break;
+                }
+            } else {
+                output.append(text.substr(start, cursor - start + 2));
+            }
             pos = cursor + 2;
             continue;
         }
@@ -907,7 +946,7 @@ std::string TagsModule::Impl::ExpandFunctionTags(
             output.append(text.substr(start, cursor - start + 2));
         }
         pos = cursor + 2;
-        if (CurrentDispatchCannotContinue(context.runningBindRuntimeId)) {
+        if (context.allowSideEffects && CurrentDispatchCannotContinue(context.runningBindRuntimeId)) {
             break;
         }
     }
@@ -924,6 +963,10 @@ std::string TagsModule::Impl::ExpandTextRecursive(
     const EvaluationContext& context,
     int depth,
     TagExpansionTrace* trace) const {
+    if (context.allowSideEffects && context.runningBindRuntimeId != 0
+        && CurrentDispatchCannotContinue(context.runningBindRuntimeId)) {
+        return {};
+    }
     if (depth > kRecursionLimit) {
         if (trace && trace->telemetryEnabled) {
             ++trace->recursionLimitHits;
@@ -953,7 +996,7 @@ std::string TagsModule::Impl::ExpandTextRecursive(
     }
 
     const std::string withFunctions = ExpandFunctionTags(functionInput, context, depth, trace);
-    if (CurrentDispatchCannotContinue(context.runningBindRuntimeId)) {
+    if (context.allowSideEffects && CurrentDispatchCannotContinue(context.runningBindRuntimeId)) {
         return withFunctions;
     }
     if (withFunctions.find('{') == std::string::npos) {
@@ -966,8 +1009,15 @@ void TagsModule::Impl::RecordCursorMarker(
     CursorTarget target,
     const std::string& currentOutput,
     const EvaluationContext& context) const {
+    if (!context.allowSideEffects || !context.cursorIntents) {
+        return;
+    }
     const int position = CursorPositionForOutput(target, currentOutput);
     RecordCursorRange(target, position, position, context);
+    if (target == CursorTarget::SampDialog) {
+        const int utf16Position = Utf16CodeUnitLength(currentOutput);
+        context.cursorIntents->autoArizonaDialog = {utf16Position, utf16Position, true};
+    }
 }
 
 void TagsModule::Impl::RecordCursorRange(
@@ -1010,6 +1060,9 @@ void TagsModule::Impl::RecordCursorRange(
     range->start = start;
     range->finish = finish;
     range->valid = true;
+    if (target == CursorTarget::SampDialog) {
+        context.cursorIntents->autoArizonaDialog = *range;
+    }
 }
 
 std::string TagsModule::Impl::ExpandText(std::string_view text) const {
@@ -1045,7 +1098,8 @@ TagsModule::Impl::ExpandedText TagsModule::Impl::ExpandTextWithCursorIntents(std
 
 TagsModule::Impl::ExpandedText TagsModule::Impl::ExpandTextWithCursorIntents(
     std::string_view text,
-    const EvaluationContext& context) const {
+    const EvaluationContext& context,
+    int depth) const {
     ExpandedText result;
     EvaluationContext effective = context;
     if (!effective.sampApi) {
@@ -1060,13 +1114,13 @@ TagsModule::Impl::ExpandedText TagsModule::Impl::ExpandTextWithCursorIntents(
     TagExpansionTrace trace;
     trace.telemetryEnabled = debuglog::GetLevel() == debuglog::Level::Info;
     if (!trace.telemetryEnabled) {
-        result.text = ExpandTextRecursive(text, effective, 0, &trace);
+        result.text = ExpandTextRecursive(text, effective, depth, &trace);
         return result;
     }
     trace.source = ResolveTagPerfSource(effective);
     trace.inputBytes = text.size();
     const double beginMs = TagsPerfNowMs();
-    result.text = ExpandTextRecursive(text, effective, 0, &trace);
+    result.text = ExpandTextRecursive(text, effective, depth, &trace);
     trace.outputBytes = result.text.size();
     RecordTagExpansionPerf(trace, TagsPerfNowMs() - beginMs);
     return result;
@@ -1078,79 +1132,66 @@ std::string TagsModule::Impl::ExpandHudText(std::string_view text) const {
     return ExpandText(text, context);
 }
 
-std::string TagsModule::Impl::ExpandOutgoingText(
-    std::string_view text,
-    std::string_view activationSource,
-    std::string_view activationText) const {
-    return ExpandText(text, ResolveActiveContext(activationSource, activationText));
-}
-
-bool TagsModule::Impl::ProcessExternalText(std::string& text, ExternalTextPath path) const {
-    if (path == ExternalTextPath::LocalChat) {
-        externalTagPerfStats_.local.fetch_add(1, std::memory_order_relaxed);
-    } else {
-        externalTagPerfStats_.send.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    if (!ExpandExternalTagsEnabled()) {
-        externalTagPerfStats_.bypassed.fetch_add(1, std::memory_order_relaxed);
-        return true;
+bool TagsModule::Impl::ProcessHookText(std::string& text, ExternalTextPath path, bool external) const {
+    if (external) {
+        auto& count = path == ExternalTextPath::LocalChat ? externalTagPerfStats_.local : externalTagPerfStats_.send;
+        count.fetch_add(1, std::memory_order_relaxed);
+        if (!ExpandExternalTagsEnabled()) {
+            externalTagPerfStats_.bypassed.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
     }
 
     if (!MightContainAnyTag(text)) {
         return true;
     }
 
-    const std::string original = text;
-    try {
-        switch (path) {
-        case ExternalTextPath::SendCommand:
-            text = ExpandOutgoingText(original, "command", original);
-            break;
-        case ExternalTextPath::SendChat:
-            text = ExpandOutgoingText(original, "chat", original);
-            break;
-        case ExternalTextPath::LocalChat: {
-            EvaluationContext context = ResolveActiveContext("external", original);
-            context.allowSideEffects = true;
-            text = ExpandText(original, context);
-            break;
-        }
-        }
-    } catch (const std::exception& error) {
-        text = original;
-        externalTagPerfStats_.failed.fetch_add(1, std::memory_order_relaxed);
-        const std::uint64_t now = GetTickCount64();
-        std::uint64_t previous = externalTagPerfStats_.lastFailureLogAtMs.load(std::memory_order_relaxed);
-        if (now - previous >= kExternalTagsFailureLogThrottleMs
-            && externalTagPerfStats_.lastFailureLogAtMs.compare_exchange_strong(
-                previous,
-                now,
-                std::memory_order_relaxed)) {
-            debuglog::WriteError("[tags][external] expansion failed: %s", error.what());
-        }
-        return true;
-    } catch (...) {
-        text = original;
-        externalTagPerfStats_.failed.fetch_add(1, std::memory_order_relaxed);
-        const std::uint64_t now = GetTickCount64();
-        std::uint64_t previous = externalTagPerfStats_.lastFailureLogAtMs.load(std::memory_order_relaxed);
-        if (now - previous >= kExternalTagsFailureLogThrottleMs
-            && externalTagPerfStats_.lastFailureLogAtMs.compare_exchange_strong(
-                previous,
-                now,
-                std::memory_order_relaxed)) {
-            debuglog::WriteError("[tags][external] expansion failed: unknown exception");
+    // The hook is synchronous, while resolvers and their caches belong to the game tick thread.
+    if (evaluationThreadId_.load(std::memory_order_relaxed) != GetCurrentThreadId()) {
+        if (external) {
+            externalTagPerfStats_.bypassed.fetch_add(1, std::memory_order_relaxed);
         }
         return true;
     }
 
-    if (text != original) {
-        externalTagPerfStats_.changed.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (!original.empty() && text.empty() && text != original) {
-        externalTagPerfStats_.suppressed.fetch_add(1, std::memory_order_relaxed);
-        return false;
+    const auto logFailure = [&](const char* error) {
+        if (external) {
+            externalTagPerfStats_.failed.fetch_add(1, std::memory_order_relaxed);
+        }
+        const std::uint64_t now = GetTickCount64();
+        std::uint64_t previous = externalTagPerfStats_.lastFailureLogAtMs.load(std::memory_order_relaxed);
+        if ((previous == 0 || now - previous >= kExternalTagsFailureLogThrottleMs)
+            && externalTagPerfStats_.lastFailureLogAtMs.compare_exchange_strong(
+                previous,
+                now,
+                std::memory_order_relaxed)) {
+            debuglog::WriteError("[tags][hook] expansion failed external=%d: %s", external ? 1 : 0, error);
+        }
+    };
+
+    const char* source = path == ExternalTextPath::LocalChat ? "external"
+        : path == ExternalTextPath::SendCommand ? "command" : "chat";
+    try {
+        EvaluationContext context = ResolveActiveContext(source, text);
+        context.allowSideEffects &= !g_pureCodeEvaluation;
+        std::string expanded = ExpandText(text, context);
+        if (expanded != text) {
+            const bool suppressed = std::all_of(expanded.begin(), expanded.end(), [](unsigned char ch) {
+                return std::isspace(ch) != 0;
+            });
+            if (external) {
+                externalTagPerfStats_.changed.fetch_add(1, std::memory_order_relaxed);
+                if (suppressed) {
+                    externalTagPerfStats_.suppressed.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            text = std::move(expanded);
+            return !suppressed;
+        }
+    } catch (const std::exception& error) {
+        logFailure(error.what());
+    } catch (...) {
+        logFailure("unknown exception");
     }
     return true;
 }

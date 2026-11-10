@@ -972,7 +972,7 @@ void BinderModule::Impl::DrawExplorerKeyboardShortcuts(const bool focused) {
 }
 
 void BinderModule::Impl::DrawExplorerSearchResults() {
-    const std::string query = ToLower(Trim(bindSearch));
+    const std::wstring query = binder_tags::FoldUtf8(Trim(bindSearch));
     if (query.empty()) {
         return;
     }
@@ -988,8 +988,8 @@ void BinderModule::Impl::DrawExplorerSearchResults() {
 
     std::vector<SearchResult> results;
     for (const BinderCategory& category : categories) {
-        const std::string hay = ToLower(category.name);
-        if (hay.find(query) != std::string::npos) {
+        const std::wstring hay = binder_tags::FoldUtf8(category.name);
+        if (hay.find(query) != std::wstring::npos) {
             results.push_back(SearchResult{
                 category.id,
                 ExplorerItem{ ExplorerItemKind::Folder, category.name },
@@ -1008,8 +1008,9 @@ void BinderModule::Impl::DrawExplorerSearchResults() {
                 if (!child) {
                     continue;
                 }
-                const std::string hay = ToLower(category.name + " " + child->name + " " + JoinPath(BuildFolderPath(child)));
-                if (hay.find(query) != std::string::npos) {
+                const std::wstring hay = binder_tags::FoldUtf8(
+                    category.name + " " + child->name + " " + JoinPath(BuildFolderPath(child)));
+                if (hay.find(query) != std::wstring::npos) {
                     results.push_back(SearchResult{ category.id, item, path, false });
                 }
                 self(self, category, child);
@@ -1022,8 +1023,9 @@ void BinderModule::Impl::DrawExplorerSearchResults() {
                 if (hotkey.categoryId != category.id) {
                     continue;
                 }
-                const std::string hay = ToLower(category.name + " " + hotkey.label + " " + hotkey.command + " " + JoinPath(hotkey.folderPath));
-                if (hay.find(query) != std::string::npos) {
+                const std::wstring hay = binder_tags::FoldUtf8(
+                    category.name + " " + hotkey.label + " " + hotkey.command + " " + JoinPath(hotkey.folderPath));
+                if (hay.find(query) != std::wstring::npos) {
                     results.push_back(SearchResult{ category.id, item, path, false });
                 }
             }

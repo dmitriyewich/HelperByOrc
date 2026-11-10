@@ -87,7 +87,7 @@ struct State {
     std::size_t visibleEntriesHash = 0;
     std::array<int, 13> categoryCountsCache{};
     std::size_t categoryCountsEntriesHash = 0;
-    std::vector<std::string> searchBlobCache{};
+    std::vector<std::wstring> searchBlobCache{};
     std::size_t searchBlobEntriesHash = 0;
     UiLanguage searchBlobLanguageCache = UiLanguage::Russian;
 };

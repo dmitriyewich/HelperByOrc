@@ -135,7 +135,7 @@ struct ExpansionCache {
 
 struct DeferredParameter {
     const void* context = nullptr;
-    std::string (*resolve)(const void*) = nullptr;
+    std::optional<std::string> (*resolve)(const void*) = nullptr;
 };
 
 class Runtime {

@@ -23,6 +23,7 @@ namespace fs = std::filesystem;
 
 constexpr std::uint64_t kTelemetryWindowMs = 5000;
 constexpr std::uint64_t kFailureLogThrottleMs = 5000;
+constexpr std::uint64_t kHudCallbackMinIntervalMs = 100;
 constexpr std::uint64_t kMaxLuaFileBytes = 1024 * 1024;
 constexpr double kInt64MinAsDouble = -9223372036854775808.0;
 constexpr double kInt64ExclusiveMaxAsDouble = 9223372036854775808.0;
@@ -124,16 +125,14 @@ bool HasSuffix(std::string_view value, std::string_view suffix) {
         && value.substr(value.size() - suffix.size()) == suffix;
 }
 
-bool CacheKeyBelongsToProvider(std::string_view key, std::string_view providerId) {
-    const std::string prefix = std::to_string(providerId.size()) + ":" + std::string(providerId) + "|";
-    return key.starts_with(prefix);
+std::string MakeCachePrefix(std::string_view value) {
+    return std::to_string(value.size()) + ":" + std::string(value) + "|";
 }
 
 bool CacheKeyBelongsToVariable(
     std::string_view key,
-    std::string_view providerId,
-    std::string_view normalizedName) {
-    const std::string providerPrefix = std::to_string(providerId.size()) + ":" + std::string(providerId) + "|";
+    std::string_view providerPrefix,
+    std::string_view namePrefix) {
     if (!key.starts_with(providerPrefix)) {
         return false;
     }
@@ -141,7 +140,6 @@ bool CacheKeyBelongsToVariable(
     if (rest.size() < 2 || rest[1] != '|') {
         return false;
     }
-    const std::string namePrefix = std::to_string(normalizedName.size()) + ":" + std::string(normalizedName) + "|";
     return rest.substr(2).starts_with(namePrefix);
 }
 
@@ -225,6 +223,13 @@ struct TransparentStringEqual {
     }
 };
 
+struct EvaluationScope {
+    explicit EvaluationScope(bool& evaluating) : evaluating(evaluating) { evaluating = true; }
+    ~EvaluationScope() { evaluating = false; }
+
+    bool& evaluating;
+};
+
 } // namespace
 
 class Runtime::Impl {
@@ -234,6 +239,7 @@ public:
         std::string normalizedName{};
         bool active = false;
         bool quarantined = false;
+        bool evaluating = false; // Accessed only on the established Lua owner thread.
         std::uint32_t consecutiveFailures = 0;
         std::uint64_t lastErrorLogAtMs = 0;
         std::uint64_t suppressedErrorLogs = 0;
@@ -242,11 +248,12 @@ public:
     struct CacheEntry {
         std::optional<std::string> value{};
         std::uint64_t updatedAtMs = 0;
+        bool failed = false;
     };
 
     struct ProviderRecord {
         ProviderStatus status{};
-        fs::path sourcePath{};
+        std::string sourcePathUtf8{};
         DWORD sessionThreadId = 0;
         bool sessionActive = false;
         bool sessionReady = false;
@@ -321,10 +328,11 @@ public:
     void StorePersistentLocked(
         const std::string& key,
         std::optional<std::string> value,
-        std::uint64_t updatedAtMs) const {
+        std::uint64_t updatedAtMs,
+        bool failed = false) const {
         lastGood.erase(key);
         EnsureCacheSlotLocked(key);
-        persistentCache[key] = { std::move(value), updatedAtMs };
+        persistentCache[key] = { std::move(value), updatedAtMs, failed };
     }
 
     void StoreLastGoodLocked(
@@ -359,20 +367,10 @@ public:
                     return variable && variable->registration.providerId == providerId;
                 }),
             variables.end());
-        for (auto it = persistentCache.begin(); it != persistentCache.end();) {
-            if (CacheKeyBelongsToProvider(it->first, providerId)) {
-                it = persistentCache.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = lastGood.begin(); it != lastGood.end();) {
-            if (CacheKeyBelongsToProvider(it->first, providerId)) {
-                it = lastGood.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        const std::string prefix = MakeCachePrefix(providerId);
+        const auto belongsToProvider = [&](const auto& entry) { return entry.first.starts_with(prefix); };
+        std::erase_if(persistentCache, belongsToProvider);
+        std::erase_if(lastGood, belongsToProvider);
     }
 
     void RebuildIndexLocked() {
@@ -382,7 +380,11 @@ public:
         nameClaims.reserve(variables.size());
         for (const std::shared_ptr<VariableRecord>& variable : variables) {
             if (variable) {
-                ++nameClaims[variable->normalizedName];
+                const auto provider = providers.find(variable->registration.providerId);
+                if (provider != providers.end() && provider->second->status.enabled
+                    && provider->second->sessionReady) {
+                    ++nameClaims[variable->normalizedName];
+                }
             }
         }
 
@@ -409,17 +411,18 @@ public:
             }
             ProviderRecord& provider = *providerIt->second;
             ++provider.status.registeredVariables;
+            if (!provider.status.enabled || !provider.sessionReady) {
+                continue;
+            }
 
             const bool reserved = reservedSimpleNames.contains(variable->normalizedName)
                 || reservedFunctionNames.contains(variable->normalizedName);
-            const bool duplicate = nameClaims[variable->normalizedName] > 1;
+            const bool duplicate = nameClaims.at(variable->normalizedName) > 1;
             if (reserved || duplicate) {
-                if (provider.sessionReady) {
-                    provider.status.state = ProviderState::Conflict;
-                    provider.status.detail = reserved
-                        ? "variable name conflicts with built-in or tags.custom_vars"
-                        : "duplicate code variable name";
-                }
+                provider.status.state = ProviderState::Conflict;
+                provider.status.detail = reserved
+                    ? "variable name conflicts with built-in or tags.custom_vars"
+                    : "duplicate code variable name";
             }
         }
 
@@ -430,6 +433,7 @@ public:
             }
             const auto providerIt = providers.find(variable->registration.providerId);
             if (providerIt == providers.end()
+                || !providerIt->second->status.enabled
                 || providerIt->second->status.state != ProviderState::Ready
                 || variable->quarantined) {
                 continue;
@@ -564,7 +568,7 @@ public:
             provider->status.detail = provider->status.enabled
                 ? "waiting for MoonLoader host"
                 : "disabled until explicitly enabled";
-            provider->sourcePath = path;
+            provider->sourcePathUtf8 = WideToUtf8(path);
             providerOrder.push_back(id);
             providers.emplace(id, std::move(provider));
         }
@@ -812,6 +816,9 @@ void Runtime::SetReservedNames(
     std::unordered_set<std::string> simpleNames,
     std::unordered_set<std::string> functionNames) {
     std::lock_guard lock(impl_->mutex);
+    if (impl_->reservedSimpleNames == simpleNames && impl_->reservedFunctionNames == functionNames) {
+        return;
+    }
     impl_->reservedSimpleNames = std::move(simpleNames);
     impl_->reservedFunctionNames = std::move(functionNames);
     impl_->RebuildIndexLocked();
@@ -828,13 +835,12 @@ std::optional<std::string> Runtime::Resolve(
     const double lookupBeginMs = PerfNowMs();
 
     const DWORD currentThread = GetCurrentThreadId();
+    const Impl::ActiveIndex& activeIndex = kind == VariableKind::Simple
+        ? impl_->activeSimpleIndex : impl_->activeFunctionIndex;
     std::shared_ptr<Impl::VariableRecord> variable;
     bool sampReady = false;
     {
         std::lock_guard lock(impl_->mutex);
-        const Impl::ActiveIndex& activeIndex = kind == VariableKind::Simple
-            ? impl_->activeSimpleIndex
-            : impl_->activeFunctionIndex;
         const auto indexIt = activeIndex.find(normalizedName);
         if (indexIt == activeIndex.end()) {
             return std::nullopt;
@@ -852,20 +858,7 @@ std::optional<std::string> Runtime::Resolve(
             return std::nullopt;
         }
         variable = indexIt->second;
-        const auto providerIt = impl_->providers.find(variable->registration.providerId);
-        if (providerIt == impl_->providers.end() || providerIt->second->status.state != ProviderState::Ready) {
-            return std::nullopt;
-        }
         sampReady = impl_->sampReady;
-    }
-
-    std::string deferredParameterStorage;
-    if (deferredParameter.resolve) {
-        deferredParameterStorage = deferredParameter.resolve(deferredParameter.context);
-        parameter = deferredParameterStorage;
-    }
-    if (parameter.size() > kMaxParameterBytes) {
-        return std::nullopt;
     }
 
     const bool isAction = variable->registration.effect == VariableEffect::Action;
@@ -881,23 +874,47 @@ std::optional<std::string> Runtime::Resolve(
         impl_->perf.lookupMaxMs = std::max(impl_->perf.lookupMaxMs, lookupElapsedMs);
         return std::string();
     }
+    if (variable->evaluating) {
+        return std::nullopt;
+    }
 
-    const std::string cacheKey = MakeCacheKey(
+    std::optional<std::string> deferredParameterStorage;
+    if (deferredParameter.resolve) {
+        deferredParameterStorage = deferredParameter.resolve(deferredParameter.context);
+        if (!deferredParameterStorage) {
+            return std::string();
+        }
+        parameter = *deferredParameterStorage;
+    }
+    if (parameter.size() > kMaxParameterBytes) {
+        return std::nullopt;
+    }
+
+    const CachePolicy policy = variable->registration.cachePolicy;
+    const std::uint64_t now = GetTickCount64();
+    const bool hud = context.activationSource == "hud";
+    const bool limitHud = hud && policy != CachePolicy::Event;
+    std::string cacheKey = MakeCacheKey(
         variable->registration.providerId,
         kind,
         variable->normalizedName,
         parameter,
-        variable->registration.cachePolicy == CachePolicy::Event
-            ? 0
-            : MakeContextDiscriminator(context));
-    const std::uint64_t now = GetTickCount64();
-    const bool hud = context.activationSource == "hud";
+        policy == CachePolicy::Event ? 0 : MakeContextDiscriminator(context));
+    if (limitHud) {
+        cacheKey.append("|hud");
+    }
 
-    if (variable->registration.cachePolicy == CachePolicy::Expansion && expansionCache) {
+    if (policy == CachePolicy::Expansion && expansionCache) {
         const auto it = expansionCache->values.find(cacheKey);
         if (it != expansionCache->values.end()) {
             const double lookupElapsedMs = PerfNowMs() - lookupBeginMs;
             std::lock_guard lock(impl_->mutex);
+            if (deferredParameter.resolve) {
+                const auto active = activeIndex.find(normalizedName);
+                if (active == activeIndex.end() || active->second != variable) {
+                    return std::nullopt;
+                }
+            }
             ++impl_->perf.cacheHits;
             ++impl_->perf.lookups;
             ++impl_->perf.warmLookups;
@@ -910,13 +927,19 @@ std::optional<std::string> Runtime::Resolve(
 
     {
         std::lock_guard lock(impl_->mutex);
+        if (deferredParameter.resolve) {
+            const auto active = activeIndex.find(normalizedName);
+            if (active == activeIndex.end() || active->second != variable) {
+                return std::nullopt;
+            }
+        }
         const auto it = impl_->persistentCache.find(cacheKey);
         if (it != impl_->persistentCache.end()) {
-            const bool ttlHit = variable->registration.cachePolicy == CachePolicy::Ttl
-                && variable->registration.ttlMs > 0
-                && now >= it->second.updatedAtMs
-                && now - it->second.updatedAtMs < variable->registration.ttlMs;
-            const bool eventHit = variable->registration.cachePolicy == CachePolicy::Event;
+            const std::uint64_t ttl = policy == CachePolicy::Ttl && !it->second.failed
+                ? variable->registration.ttlMs : 0;
+            const std::uint64_t interval = limitHud ? std::max(ttl, kHudCallbackMinIntervalMs) : ttl;
+            const bool ttlHit = now >= it->second.updatedAtMs && now - it->second.updatedAtMs < interval;
+            const bool eventHit = policy == CachePolicy::Event;
             if (ttlHit || eventHit) {
                 const double lookupElapsedMs = PerfNowMs() - lookupBeginMs;
                 ++impl_->perf.cacheHits;
@@ -934,6 +957,7 @@ std::optional<std::string> Runtime::Resolve(
     const double beginMs = PerfNowMs();
     EvaluationOutcome outcome;
     try {
+        const EvaluationScope evaluating(variable->evaluating);
         outcome = variable->registration.callback(EvaluationRequest{ &context, parameter, sampReady });
     } catch (const std::exception& error) {
         outcome.error = std::string("internal callback exception: ") + error.what();
@@ -969,6 +993,10 @@ std::optional<std::string> Runtime::Resolve(
     const double lookupElapsedMs = PerfNowMs() - lookupBeginMs;
     {
         std::lock_guard lock(impl_->mutex);
+        const auto active = activeIndex.find(normalizedName);
+        if (active == activeIndex.end() || active->second != variable) {
+            return std::nullopt;
+        }
         ++impl_->perf.lookups;
         ++impl_->perf.coldLookups;
         impl_->perf.lookupTotalMs += lookupElapsedMs;
@@ -988,13 +1016,12 @@ std::optional<std::string> Runtime::Resolve(
 
         if (outcome.ok) {
             variable->consecutiveFailures = 0;
-            if (variable->registration.cachePolicy == CachePolicy::Ttl
-                || variable->registration.cachePolicy == CachePolicy::Event) {
+            if (limitHud || policy == CachePolicy::Ttl || policy == CachePolicy::Event) {
                 impl_->StorePersistentLocked(cacheKey, formatted, now);
             } else {
                 impl_->StoreLastGoodLocked(cacheKey, formatted, now);
             }
-            if (variable->registration.cachePolicy == CachePolicy::Expansion && expansionCache) {
+            if (policy == CachePolicy::Expansion && expansionCache) {
                 if (expansionCache->values.size() < kMaxCacheEntries) {
                     expansionCache->values[cacheKey] = formatted;
                 }
@@ -1016,6 +1043,10 @@ std::optional<std::string> Runtime::Resolve(
                 ++variable->suppressedErrorLogs;
             }
             fallback = impl_->LastGoodValueLocked(cacheKey);
+            if (limitHud) {
+                // Failed refreshes may retry after the HUD floor even if the configured TTL is longer.
+                impl_->StorePersistentLocked(cacheKey, fallback, now, true);
+            }
             if (outcome.timeout || variable->consecutiveFailures >= 3) {
                 variable->quarantined = true;
                 variable->active = false;
@@ -1118,6 +1149,11 @@ bool Runtime::SetProviderEnabled(std::string_view providerId, bool enabled) {
             return false;
         }
         it->second->status.enabled = enabled;
+        if (!enabled) {
+            it->second->status.state = ProviderState::Disabled;
+            it->second->status.detail.clear();
+            impl_->RebuildIndexLocked();
+        }
     }
     RequestReload();
     return true;
@@ -1126,6 +1162,7 @@ bool Runtime::SetProviderEnabled(std::string_view providerId, bool enabled) {
 std::vector<LuaPlanEntry> Runtime::LuaPlan() const {
     std::vector<LuaPlanEntry> result;
     std::lock_guard lock(impl_->mutex);
+    result.reserve(impl_->providerOrder.size());
     for (const std::string& id : impl_->providerOrder) {
         const auto it = impl_->providers.find(id);
         if (it == impl_->providers.end()) {
@@ -1133,7 +1170,7 @@ std::vector<LuaPlanEntry> Runtime::LuaPlan() const {
         }
         result.push_back(LuaPlanEntry{
             id,
-            WideToUtf8(it->second->sourcePath),
+            it->second->sourcePathUtf8,
             it->second->status.enabled,
             impl_->generation,
             it->second->status.state,
@@ -1216,6 +1253,10 @@ bool Runtime::RegisterVariable(Registration registration, std::string& error) {
         error = "name must contain only A-Z, a-z, 0-9 or _ and be 1-64 bytes";
         return false;
     }
+    if (registration.kind == VariableKind::Simple && textencoding::IsSampColorName(registration.name)) {
+        error = "simple variable name conflicts with a SA:MP color code";
+        return false;
+    }
     if (registration.providerId.empty() || registration.providerId.size() > kMaxProviderIdBytes) {
         error = "invalid provider id";
         return false;
@@ -1280,7 +1321,7 @@ bool Runtime::RegisterVariable(Registration registration, std::string& error) {
     variable->normalizedName = registration.name;
     variable->registration = std::move(registration);
     impl_->variables.push_back(std::move(variable));
-    impl_->RebuildIndexLocked();
+    ++providerIt->second->status.registeredVariables;
     return true;
 }
 
@@ -1367,20 +1408,13 @@ bool Runtime::Invalidate(std::string_view providerId, std::string_view name) {
     if (!registered) {
         return false;
     }
-    for (auto it = impl_->persistentCache.begin(); it != impl_->persistentCache.end();) {
-        if (CacheKeyBelongsToVariable(it->first, providerId, normalized)) {
-            it = impl_->persistentCache.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    for (auto it = impl_->lastGood.begin(); it != impl_->lastGood.end();) {
-        if (CacheKeyBelongsToVariable(it->first, providerId, normalized)) {
-            it = impl_->lastGood.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    const std::string providerPrefix = MakeCachePrefix(providerId);
+    const std::string namePrefix = MakeCachePrefix(normalized);
+    const auto belongsToVariable = [&](const auto& entry) {
+        return CacheKeyBelongsToVariable(entry.first, providerPrefix, namePrefix);
+    };
+    std::erase_if(impl_->persistentCache, belongsToVariable);
+    std::erase_if(impl_->lastGood, belongsToVariable);
     return true;
 }
 

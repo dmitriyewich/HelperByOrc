@@ -50,29 +50,28 @@ public:
     void PushContext(const EvaluationContext& context) const;
     void PopContext() const;
 
+    void ResetBindExecution(std::uint64_t runtimeId);
+    bool HasPendingBindWait(std::uint64_t runtimeId) const;
     std::optional<int> ConsumePendingBindDelayOverride(std::uint64_t runtimeId) const;
     bool ConsumeCurrentDispatchBlocked(std::uint64_t runtimeId) const;
     bool ConsumeCurrentDispatchSkipped(std::uint64_t runtimeId) const;
     bool ConsumeCurrentDispatchSkipIfEmpty(std::uint64_t runtimeId) const;
     void Tick(bool sampReady);
+    void ObserveWindowInput(UINT message, WPARAM wparam, LPARAM lparam, bool foreground);
     bool ExpandExternalTagsEnabled() const;
     void SetExpandExternalTagsEnabled(bool enabled);
-    bool ProcessExternalText(std::string& text, ExternalTextPath path) const;
+    bool ProcessHookText(std::string& text, ExternalTextPath path, bool external) const;
     bool IsMiscHomePage() const;
     void DrawMiscTab();
     std::string ExpandText(std::string_view text) const;
     std::string ExpandText(std::string_view text, const EvaluationContext& context) const;
     ExpandedText ExpandTextWithCursorIntents(std::string_view text) const;
-    ExpandedText ExpandTextWithCursorIntents(std::string_view text, const EvaluationContext& context) const;
+    ExpandedText ExpandTextWithCursorIntents(std::string_view text, const EvaluationContext& context, int depth = 0) const;
     DialogInputSetResult SetActiveDialogInputTextAuto(
         std::string_view text,
         const CursorIntents* cursorIntents,
         bool alreadyDecoded) const;
     std::string ExpandHudText(std::string_view text) const;
-    std::string ExpandOutgoingText(
-        std::string_view text,
-        std::string_view activationSource,
-        std::string_view activationText) const;
     const std::vector<CatalogEntry>& CatalogEntries() const;
     const std::vector<std::pair<std::string, std::string>>& CustomVariables() const;
     const std::vector<VirtualKeyPickerEntry>& VirtualKeyPickerEntries() const;
@@ -202,6 +201,8 @@ public:
     struct TargetTrackerState {
         int currentId = -1;
         int lastId = -1;
+        std::string lastNick;
+        std::uintptr_t lastTrackedAimPed = 0;
         std::uintptr_t manualSelectionAimPed = 0;
         std::uintptr_t lastLoggedPed = 0;
         int lastLoggedResolvedId = -1;
@@ -271,13 +272,9 @@ public:
         std::string rawExpression{};
     };
 
-    struct WaitIfKeyState {
-        unsigned int keyCode = 0;
-        bool initialized = false;
-        bool previousDown = false;
-        bool currentDown = false;
-        bool pressed = false;
-        bool released = false;
+    struct WaitIfInputSequence {
+        std::atomic<std::uint64_t> presses{0};
+        std::atomic<std::uint64_t> releases{0};
     };
 
     struct WaitIfRuntimeState {
@@ -286,10 +283,9 @@ public:
         std::string preparedExpression{};
         std::string expandedExpression{};
         std::optional<waitif::CompiledExpression> compiled{};
-        std::vector<WaitIfKeyState> keys{};
         std::uint64_t startedAtMs = 0;
         std::uint64_t nextEvaluationAtMs = 0;
-        std::uint64_t keySampleGeneration = 0;
+        std::uint64_t lastInputSequence = 0;
         bool hasNestedTags = false;
         bool waitingLogged = false;
         bool completed = false;
@@ -307,6 +303,7 @@ public:
         std::uint64_t runtimeId = 0;
         int dialogId = -1;
         std::uint64_t dialogGeneration = 0;
+        bool listItemSubmittedInDispatch = false;
     };
 
     enum class PendingArzDialogQueryKind {
@@ -319,11 +316,13 @@ public:
         std::uint64_t runtimeId = 0;
         PendingArzDialogQueryKind kind = PendingArzDialogQueryKind::InputText;
         std::uint64_t deadlineAtMs = 0;
+        std::uint64_t dialogGeneration = 0;
     };
 
     struct ReadyArzDialogQuery {
         std::uint64_t runtimeId = 0;
         PendingArzDialogQueryKind kind = PendingArzDialogQueryKind::InputText;
+        std::uint64_t dialogGeneration = 0;
     };
 
     struct ClosestPlayerQueryResult {
@@ -652,7 +651,8 @@ public:
     void RememberArzDialogTransitionBaseline(
         std::uint64_t runtimeId,
         int dialogId,
-        std::uint64_t dialogGeneration);
+        std::uint64_t dialogGeneration,
+        bool listItemSubmittedInDispatch = false);
     std::optional<ArzDialogTransitionBaseline> FindArzDialogTransitionBaseline(std::uint64_t runtimeId) const;
     void ClearArzDialogTransitionBaseline(std::uint64_t runtimeId);
     void NotifyTagError(std::string_view text, double durationMs = 2800.0) const;
@@ -666,9 +666,10 @@ public:
     void QueuePendingArzDialogQueryWait(
         std::uint64_t runtimeId,
         PendingArzDialogQueryKind kind,
-        std::uint64_t deadlineAtMs) const;
+        std::uint64_t deadlineAtMs,
+        std::uint64_t dialogGeneration) const;
     bool HasPendingArzDialogQueryWait(std::uint64_t runtimeId) const;
-    bool ConsumeReadyArzDialogQuery(std::uint64_t runtimeId, PendingArzDialogQueryKind kind) const;
+    std::optional<std::uint64_t> FindReadyArzDialogQuery(std::uint64_t runtimeId, PendingArzDialogQueryKind kind) const;
     void MarkCurrentDispatchBlocked(std::uint64_t runtimeId) const;
     void MarkCurrentDispatchSkipped(std::uint64_t runtimeId) const;
     void MarkCurrentDispatchSkipIfEmpty(std::uint64_t runtimeId) const;
@@ -697,7 +698,6 @@ public:
     void RecordCursorMarker(CursorTarget target, const std::string& currentOutput, const EvaluationContext& context) const;
     void RecordCursorRange(CursorTarget target, int start, int finish, const EvaluationContext& context) const;
 
-    std::optional<std::string> ResolveSimpleTag(std::string_view name, const EvaluationContext& context) const;
     std::optional<std::string> ResolveSimpleTagNormalized(
         std::string_view normalizedName,
         const EvaluationContext& context,
@@ -930,6 +930,10 @@ public:
         std::string_view rawParam,
         const EvaluationContext& context,
         int depth) const;
+    std::optional<std::string_view> SelectIfAndOrBranch(
+        std::string_view rawParam,
+        const EvaluationContext& context,
+        int depth) const;
     std::optional<std::string> ResolveBuiltinTimefFunctionTag(
         std::string_view param,
         const EvaluationContext& context) const;
@@ -955,7 +959,8 @@ public:
         const EvaluationContext& context) const;
     std::optional<std::string> ResolveBuiltinDialogSetTextFunctionTag(
         std::string_view param,
-        const EvaluationContext& context) const;
+        const EvaluationContext& context,
+        int depth) const;
     std::optional<std::string> ResolveBuiltinDialogItemFunctionTag(
         std::string_view param,
         const EvaluationContext& context) const;
@@ -977,7 +982,8 @@ public:
         const EvaluationContext& context) const;
     std::optional<std::string> ResolveBuiltinArzDialogSetInputTextFunctionTag(
         std::string_view param,
-        const EvaluationContext& context) const;
+        const EvaluationContext& context,
+        int depth) const;
     std::optional<std::string> ResolveBuiltinArzDialogGetInputTextFunctionTag(
         std::string_view param,
         const EvaluationContext& context) const;
@@ -1005,6 +1011,7 @@ public:
     EvaluationContext ResolveActiveContext(std::string_view defaultSource = {}, std::string_view defaultText = {}) const;
     void DrawKeyEmulatePickerPopup();
     void UpdateTargetTracker();
+    int ResolveLastTargetId(const EvaluationContext& context) const;
     void SetManualTargetId(int playerId, const void* currentAimPed);
     void ResetTargetTracker();
     void RefreshSampSessionState(bool sampReady);
@@ -1112,6 +1119,11 @@ private:
     mutable std::vector<std::uint64_t> skippedCurrentDispatchRuntimes_{};
     mutable std::vector<std::uint64_t> skipEmptyCurrentDispatchRuntimes_{};
     mutable std::vector<WaitIfRuntimeState> waitIfRuntimeStates_{};
+    std::array<WaitIfInputSequence, 256> waitIfInputSequences_{};
+    std::atomic<std::uint64_t> waitIfInputFocusSequence_{0};
+    // Updated only by the game's window thread.
+    std::atomic<std::uint64_t> waitIfWindowSequence_{0};
+    std::array<std::optional<std::uint8_t>, 3> waitIfModifierDownMasks_{};
     std::uint64_t tickGeneration_ = 1;
     mutable ClosestPlayerCache closestPlayerCache_{};
     mutable ClosestPlayerPerfStats closestPlayerPerfStats_{};
@@ -1123,6 +1135,7 @@ private:
     mutable std::unordered_map<int, VehicleNameCacheEntry> vehicleNameCache_{};
     mutable TagExpansionPerfStats tagExpansionPerfStats_{};
     mutable ExternalTagPerfStats externalTagPerfStats_{};
+    std::atomic<DWORD> evaluationThreadId_{0};
     mutable std::uint64_t lastTagExpansionSlowLogAtMs_ = 0;
     mutable ClipboardCache clipboardCache_{};
     mutable std::mutex damageStateMutex_{};
@@ -1138,7 +1151,7 @@ private:
     std::string transliterationDictionaryPathUtf8_{};
     bool transliterationDictionaryOpenFailed_ = false;
     std::vector<PendingDialogWait> pendingDialogWaits_{};
-    std::vector<ArzDialogTransitionBaseline> arzDialogTransitionBaselines_{};
+    mutable std::vector<ArzDialogTransitionBaseline> arzDialogTransitionBaselines_{};
     TargetTrackerState targetTracker_{};
     std::string keyPickerSearchQuery_{};
     std::string dialogItemPickerSearchQuery_{};

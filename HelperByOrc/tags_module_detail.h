@@ -35,11 +35,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -47,7 +49,7 @@
 #include <vector>
 
 namespace tags_module_detail {
-inline thread_local std::vector<TagsModule::OwnedEvaluationContext> g_activeContextStack;
+inline thread_local std::deque<TagsModule::OwnedEvaluationContext> g_activeContextStack;
 }
 
 using tags_module_detail::g_activeContextStack;
@@ -496,6 +498,17 @@ std::string Unquote(std::string value) {
     return value;
 }
 
+bool IsTagParameterQuote(std::string_view text, std::size_t index) {
+    if (text[index] == '"') {
+        return true;
+    }
+    if (text[index] != '\'' || index == 0) {
+        return text[index] == '\'';
+    }
+    const unsigned char previous = static_cast<unsigned char>(text[index - 1]);
+    return std::isalnum(previous) == 0 && previous < 0x80 && previous != '_';
+}
+
 std::vector<std::string_view> SplitTopLevelDelimitedParts(std::string_view text, char delimiter) {
     std::vector<std::string_view> parts;
     std::size_t partStart = 0;
@@ -518,7 +531,7 @@ std::vector<std::string_view> SplitTopLevelDelimitedParts(std::string_view text,
             continue;
         }
 
-        if (ch == '"' || ch == '\'') {
+        if (IsTagParameterQuote(text, i)) {
             quote = ch;
             continue;
         }
@@ -602,7 +615,7 @@ ArzDialogSendRespondParams ParseArzDialogSendRespondParams(std::string_view rawP
             continue;
         }
 
-        if (ch == '"' || ch == '\'') {
+        if (IsTagParameterQuote(rawParam, i)) {
             quote = ch;
             continue;
         }
@@ -665,41 +678,18 @@ std::uint32_t MakeRandomSeed(std::uintptr_t salt) {
     return seed != 0 ? seed : 0xA341316Cu;
 }
 
-std::uint32_t& TagRandomState() {
-    static std::uint32_t state = MakeRandomSeed(reinterpret_cast<std::uintptr_t>(&TagRandomState));
-    return state;
-}
-
-std::uint32_t NextRandomU32() {
-    std::uint32_t& state = TagRandomState();
-    state ^= state << 13;
-    state ^= state >> 17;
-    state ^= state << 5;
-    return state;
-}
-
-std::uint32_t RandomBounded(std::uint32_t bound) {
-    if (bound == 0) {
-        return 0;
-    }
-
-    const std::uint32_t threshold = (0u - bound) % bound;
-    for (;;) {
-        const std::uint32_t value = NextRandomU32();
-        if (value >= threshold) {
-            return value % bound;
-        }
-    }
+std::mt19937& TagRandomEngine() {
+    thread_local std::mt19937 engine(MakeRandomSeed(
+        reinterpret_cast<std::uintptr_t>(&TagRandomEngine) ^ GetCurrentThreadId()));
+    return engine;
 }
 
 std::size_t RandomIndex(std::size_t size) {
-    return static_cast<std::size_t>(RandomBounded(static_cast<std::uint32_t>(size)));
+    return std::uniform_int_distribution<std::size_t>(0, size - 1)(TagRandomEngine());
 }
 
 int RandomIntInclusive(int minValue, int maxValue) {
-    const auto span = static_cast<std::uint32_t>(
-        static_cast<std::int64_t>(maxValue) - static_cast<std::int64_t>(minValue) + 1);
-    return static_cast<int>(static_cast<std::int64_t>(minValue) + RandomBounded(span));
+    return std::uniform_int_distribution<int>(minValue, maxValue)(TagRandomEngine());
 }
 
 std::optional<std::int64_t> ParseTimeOffsetSeconds(std::string_view rawParam) {
@@ -745,50 +735,37 @@ std::optional<std::int64_t> ParseTimeOffsetSeconds(std::string_view rawParam) {
 }
 
 std::optional<std::pair<int, int>> ParseRandomIntegerRange(std::string_view rawValue) {
-    const std::string trimmed = TrimAscii(rawValue);
-    if (trimmed.empty()) {
+    const std::string_view trimmed = TrimAsciiView(rawValue);
+    if (trimmed.size() < 3) {
         return std::nullopt;
     }
 
-    for (std::size_t i = 1; i < trimmed.size(); ++i) {
-        if (trimmed[i] != '-') {
-            continue;
+    const auto parse = [](std::string_view input, int& number) {
+        if (input.starts_with('+') && input.size() > 1
+            && input[1] >= '0' && input[1] <= '9') {
+            input.remove_prefix(1);
         }
-
-        const std::string left = TrimAscii(trimmed.substr(0, i));
-        const std::string right = TrimAscii(trimmed.substr(i + 1));
-        if (left.empty() || right.empty()) {
-            continue;
-        }
-
-        char* end = nullptr;
-        const long leftValue = std::strtol(left.c_str(), &end, 10);
-        if (!end || *end != '\0') {
-            continue;
-        }
-
-        end = nullptr;
-        const long rightValue = std::strtol(right.c_str(), &end, 10);
-        if (!end || *end != '\0') {
-            continue;
-        }
-
-        if (leftValue < std::numeric_limits<int>::min()
-            || leftValue > std::numeric_limits<int>::max()
-            || rightValue < std::numeric_limits<int>::min()
-            || rightValue > std::numeric_limits<int>::max()) {
-            continue;
-        }
-
-        int minValue = static_cast<int>(leftValue);
-        int maxValue = static_cast<int>(rightValue);
-        if (minValue > maxValue) {
-            std::swap(minValue, maxValue);
-        }
-        return std::pair<int, int>{ minValue, maxValue };
+        return std::from_chars(input.data(), input.data() + input.size(), number);
+    };
+    int first = 0;
+    const auto [leftEnd, leftError] = parse(trimmed, first);
+    if (leftError != std::errc{}) {
+        return std::nullopt;
     }
-
-    return std::nullopt;
+    std::string_view right = TrimAsciiView(trimmed.substr(leftEnd - trimmed.data()));
+    if (!right.starts_with('-')) {
+        return std::nullopt;
+    }
+    right = TrimAsciiView(right.substr(1));
+    if (right.empty()) {
+        return std::nullopt;
+    }
+    int second = 0;
+    const auto [rightEnd, rightError] = parse(right, second);
+    if (rightError != std::errc{} || rightEnd != right.data() + right.size()) {
+        return std::nullopt;
+    }
+    return std::pair{ std::min(first, second), std::max(first, second) };
 }
 
 std::string FormatCurrentTimeForTimestamp(std::time_t timestamp, std::string_view format) {
@@ -1508,7 +1485,7 @@ IfAndOrSplitResult SplitIfAndOrParam(std::string_view raw) {
             continue;
         }
 
-        if (ch == '"' || ch == '\'') {
+        if (IsTagParameterQuote(raw, i)) {
             quote = ch;
         } else if (ch == '(') {
             ++roundDepth;
@@ -1983,21 +1960,26 @@ const CWeapon* FindLocalWeapon() {
     return playerPed->GetWeapon();
 }
 
+bool IsPedPoolPointerValid(const CPed* ped) {
+    auto* const pool = CPools::ms_pPedPool;
+    if (!ped || !pool || !pool->m_pObjects || !pool->m_byteMap || pool->m_nSize <= 0) {
+        return false;
+    }
+
+    const auto address = reinterpret_cast<std::uintptr_t>(ped);
+    const auto base = reinterpret_cast<std::uintptr_t>(pool->m_pObjects);
+    if (address < base) {
+        return false;
+    }
+
+    const auto index = (address - base) / pool->GetObjectSize();
+    return index < static_cast<std::size_t>(pool->m_nSize)
+        && pool->GetAt(static_cast<int>(index)) == ped;
+}
+
 const CPed* FindPlayerPedBySampId(SampApi& sampApi, int id) {
-    if (id < 0) {
-        return nullptr;
-    }
-
-    if (const void* resolvedPed = sampApi.GetPlayerPedPointer(id)) {
-        return reinterpret_cast<const CPed*>(resolvedPed);
-    }
-
-    const int localId = sampApi.Local_ID();
-    if (localId >= 0 && id == localId) {
-        return FindPlayerPed();
-    }
-
-    return nullptr;
+    const auto* const ped = static_cast<const CPed*>(sampApi.GetPlayerPedPointer(id));
+    return IsPedPoolPointerValid(ped) ? ped : nullptr;
 }
 
 bool IsVehiclePointerValid(const CVehicle* vehicle) {
@@ -2009,12 +1991,14 @@ bool IsVehiclePointerValid(const CVehicle* vehicle) {
     return vehiclePool != nullptr && vehiclePool->IsObjectValid(const_cast<CVehicle*>(vehicle));
 }
 
-std::optional<std::string> ResolveVehicleTypeForPed(const CPed* ped) {
-    if (!ped || !IsVehiclePointerValid(ped->m_pVehicle)) {
-        return std::string();
-    }
+CVehicle* FindOccupiedVehicle(const CPed* ped) {
+    // GTA can retain m_pVehicle after the ped is back on foot.
+    return ped && ped->bInVehicle && IsVehiclePointerValid(ped->m_pVehicle) ? ped->m_pVehicle : nullptr;
+}
 
-    return GetVehicleTypeName(ped->m_pVehicle->m_nModelIndex);
+std::optional<std::string> ResolveVehicleTypeForPed(const CPed* ped) {
+    const CVehicle* const vehicle = FindOccupiedVehicle(ped);
+    return vehicle ? GetVehicleTypeName(vehicle->m_nModelIndex) : std::string();
 }
 
 std::string StripDialogColorCodes(std::string_view text) {

@@ -10,7 +10,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -191,7 +190,6 @@ public:
         std::vector<std::string> missingRequiredNativeGlobals;
     };
 
-    using TextTransformCallback = std::function<std::string(std::string_view)>;
 
     static constexpr std::size_t entryPointCount = 9;
     static constexpr const char* BACKEND_STANDARD = "standard";
@@ -206,7 +204,6 @@ public:
     static const SampEntryPoint entryPoint[entryPointCount];
     static const MainOffsets main_offsets;
 
-    void attachModules(TextTransformCallback changeTagsCallback);
     bool hasSampfuncs() const;
 
     void Refresh();
@@ -355,9 +352,8 @@ private:
     bool CanUseOffsets() const;
     std::uintptr_t ModuleBase() const;
     std::uintptr_t GetAddress(const VersionedOffset& offset) const;
-    std::string PrepareOutgoingText(std::string_view text, bool alreadyDecoded, bool applyTransform) const;
+    std::string PrepareOutgoingText(std::string_view text, bool alreadyDecoded) const;
     std::string PrepareIncomingText(std::string_view text) const;
-    std::string ApplyTextTransform(std::string_view utf8Text) const;
     std::uintptr_t GetCurrentDialogListBoxPointer();
     int GetCurrentDialogSelectedIndex();
     bool ResolveSampInfo(std::uint32_t& sampInfo) const;
@@ -392,7 +388,6 @@ private:
     bool cursorModeSignatureValid_ = false;
     std::string cursorModeValidationError_;
     std::string lastError_;
-    TextTransformCallback textTransformCallback_;
     int dialogHookBypassDepth_ = 0;
     std::string functionBackendMode_ = BACKEND_STANDARD;
     std::string functionBackendActive_ = BACKEND_STANDARD;

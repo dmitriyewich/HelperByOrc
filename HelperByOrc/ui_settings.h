@@ -1365,6 +1365,7 @@
     X(ToastBindTagEmpty, "Бинд для %s не содержит строк для выполнения.", "The bind for %s has no executable lines.") \
     X(ToastBindTagNotRunning, "Бинд для %s не запущен.", "The bind for %s is not running.") \
     X(ToastBindTagNotPaused, "Бинд для %s не стоит на паузе.", "The bind for %s is not paused.") \
+    X(ToastBindTagWaiting, "Бинд для %s продолжится, когда завершится ожидание.", "The bind for %s will resume when the wait finishes.") \
     X(ToastBindTagAlreadyPaused, "Бинд для %s уже стоит на паузе.", "The bind for %s is already paused.") \
     X(ToastBindTagNoChanges, "%s не изменил состояние бинда.", "%s did not change the bind state.") \
     X(ToastBindTagPopupUnavailable, "Не удалось открыть попап строк бинда для %s.", "Failed to open the bind lines popup for %s.") \
@@ -1452,6 +1453,8 @@
     X(ValidationExistingFolderRequired, "Укажите существующую папку.", "Select an existing folder.") \
     X(ValidationFolderNameRequired, "Укажите название папки.", "Enter a folder name.") \
     X(ValidationFolderNameUnique, "Папка с таким названием уже есть здесь.", "A folder with this name already exists here.") \
+    X(ValidationFolderDepth, "Слишком глубокая вложенность папок.", "Folder nesting is too deep.") \
+    X(BinderFolderDepthSaveFailed, "Сократите вложенность папок для сохранения настроек Биндера.", "Reduce folder nesting to save Binder settings.") \
     X(ValidationFolderNameReserved, "В названии папки нельзя использовать /. Имена * и ** зарезервированы selector-ом.", "Folder names cannot contain /. The names * and ** are reserved by bind selectors.") \
     X(ValidationCategoryNameRequired, "Укажите название категории.", "Enter a category name.") \
     X(ValidationCategoryNameUnique, "Категория с таким названием уже есть.", "A category with this name already exists.") \

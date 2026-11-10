@@ -301,9 +301,14 @@ std::optional<std::string> ReadClipboardUtf8Text() {
         return std::nullopt;
     }
 
+    const std::size_t allocatedChars = GlobalSize(handle) / sizeof(wchar_t);
+    const std::size_t limit = std::min(kClipboardTagMaxLength, allocatedChars);
     std::size_t length = 0;
-    while (length < kClipboardTagMaxLength && wideText[length] != L'\0') {
+    while (length < limit && wideText[length] != L'\0') {
         ++length;
+    }
+    if (length != 0 && wideText[length - 1] >= 0xD800 && wideText[length - 1] <= 0xDBFF) {
+        --length;
     }
 
     std::string result = WideToUtf8(std::wstring_view(wideText, length));
@@ -314,28 +319,10 @@ std::optional<std::string> ReadClipboardUtf8Text() {
 
 std::optional<LocalVehicleContext> ResolveLocalVehicleContext() {
     CPed* const playerPed = FindPlayerPed();
-    if (!playerPed) {
-        return std::nullopt;
-    }
-
-    if (CVehicle* const vehicle = FindPlayerVehicle(-1, false); IsVehiclePointerValid(vehicle)) {
+    if (CVehicle* const vehicle = FindOccupiedVehicle(playerPed)) {
         return LocalVehicleContext{playerPed, vehicle};
     }
-
-    if (IsVehiclePointerValid(playerPed->m_pVehicle)) {
-        return LocalVehicleContext{playerPed, playerPed->m_pVehicle};
-    }
-
     return std::nullopt;
-}
-
-bool IsPedPoolPointerValid(const CPed* ped) {
-    if (!ped) {
-        return false;
-    }
-
-    auto* const pedPool = CPools::ms_pPedPool;
-    return pedPool != nullptr && pedPool->IsObjectValid(const_cast<CPed*>(ped));
 }
 
 bool IsMyCarOccupantPedValid(const CPed* ped) {
@@ -1036,16 +1023,8 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinBindStopAllTag(const 
 }
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinTargetIdTag(const EvaluationContext& context) const {
-    if (targetTracker_.lastId < 0) {
-        return std::string();
-    }
-
-    SampApi* sampApi = context.sampApi ? context.sampApi : sampApi_;
-    if (!sampApi || !sampApi->sampModule() || !sampApi->isSupportedVersion() || !sampApi->IsConnected(targetTracker_.lastId)) {
-        return std::string();
-    }
-
-    return std::to_string(targetTracker_.lastId);
+    const int id = ResolveLastTargetId(context);
+    return id >= 0 ? std::to_string(id) : std::string();
 }
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinTargetNickTag(const EvaluationContext& context) const {
@@ -1065,16 +1044,13 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinTargetSurnameTag(cons
 }
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinTargetHealthTag(const EvaluationContext& context) const {
-    if (targetTracker_.lastId < 0) {
+    const int id = ResolveLastTargetId(context);
+    if (id < 0) {
         return std::string();
     }
 
-    SampApi* sampApi = context.sampApi ? context.sampApi : sampApi_;
-    if (!sampApi || !sampApi->sampModule() || !sampApi->isSupportedVersion()) {
-        return std::string();
-    }
-
-    const SampApi::HealthAndArmour stats = sampApi->GetHealthAndArmour(targetTracker_.lastId);
+    SampApi* const sampApi = context.sampApi ? context.sampApi : sampApi_;
+    const SampApi::HealthAndArmour stats = sampApi->GetHealthAndArmour(id);
     if (!stats.valid) {
         return std::string();
     }
@@ -1083,16 +1059,13 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinTargetHealthTag(const
 }
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinTargetArmourTag(const EvaluationContext& context) const {
-    if (targetTracker_.lastId < 0) {
+    const int id = ResolveLastTargetId(context);
+    if (id < 0) {
         return std::string();
     }
 
-    SampApi* sampApi = context.sampApi ? context.sampApi : sampApi_;
-    if (!sampApi || !sampApi->sampModule() || !sampApi->isSupportedVersion()) {
-        return std::string();
-    }
-
-    const SampApi::HealthAndArmour stats = sampApi->GetHealthAndArmour(targetTracker_.lastId);
+    SampApi* const sampApi = context.sampApi ? context.sampApi : sampApi_;
+    const SampApi::HealthAndArmour stats = sampApi->GetHealthAndArmour(id);
     if (!stats.valid) {
         return std::string();
     }
@@ -1102,12 +1075,12 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinTargetArmourTag(const
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinTargetDistanceTag(
     const EvaluationContext& context) const {
-    SampApi* const sampApi = context.sampApi ? context.sampApi : sampApi_;
-    if (!sampApi || targetTracker_.lastId < 0) {
+    const int id = ResolveLastTargetId(context);
+    if (id < 0) {
         return std::string();
     }
-
-    const std::optional<float> distance = ResolveDistanceToPlayer(*sampApi, targetTracker_.lastId);
+    SampApi* const sampApi = context.sampApi ? context.sampApi : sampApi_;
+    const std::optional<float> distance = ResolveDistanceToPlayer(*sampApi, id);
     return distance.has_value() ? FormatOneDecimal(*distance) : std::string();
 }
 
@@ -1749,10 +1722,6 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinFpsTag(const Evaluati
 }
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinGetVehTypeTag(const EvaluationContext&) const {
-    if (CVehicle* const vehicle = FindPlayerVehicle(-1, false); IsVehiclePointerValid(vehicle)) {
-        return GetVehicleTypeName(vehicle->m_nModelIndex);
-    }
-
     return ResolveVehicleTypeForPed(FindPlayerPed());
 }
 
@@ -2119,7 +2088,7 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinCarFunctionTag(
     }
 
     const CPed* const ped = FindPlayerPedBySampId(*sampApi, *id);
-    return ped ? ResolveVehicleDisplayName(ped->m_pVehicle) : std::string();
+    return ResolveVehicleDisplayName(FindOccupiedVehicle(ped));
 }
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinCarHealthFunctionTag(
@@ -2136,10 +2105,8 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinCarHealthFunctionTag(
     }
 
     const CPed* const ped = FindPlayerPedBySampId(*sampApi, *id);
-    if (!ped || !IsVehiclePointerValid(ped->m_pVehicle)) {
-        return std::string();
-    }
-    return FormatWholeStatValue(ped->m_pVehicle->m_fHealth);
+    const CVehicle* const vehicle = FindOccupiedVehicle(ped);
+    return vehicle ? FormatWholeStatValue(vehicle->m_fHealth) : std::string();
 }
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinCarWindowFunctionTag(
@@ -2156,15 +2123,7 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinCarWindowFunctionTag(
     }
 
     const CPed* const ped = FindPlayerPedBySampId(*sampApi, *id);
-    if (!IsPedPoolPointerValid(ped)) {
-        return std::string();
-    }
-
-    const CVehicle* const vehicle = ped->m_pVehicle;
-    if (!IsVehiclePointerValid(vehicle)) {
-        return std::string();
-    }
-    return FormatVehicleWindowState(ped, vehicle);
+    return FormatVehicleWindowState(ped, FindOccupiedVehicle(ped));
 }
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinStrLowFunctionTag(
@@ -2182,6 +2141,9 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinAddTimeFunctionTag(
     }
 
     const std::time_t now = std::time(nullptr);
+    if (now < 0 || *deltaSeconds > std::numeric_limits<std::time_t>::max() - now) {
+        return std::string();
+    }
     return FormatCurrentTimeForTimestamp(now + static_cast<std::time_t>(*deltaSeconds), "%H:%M:%S");
 }
 
@@ -2223,12 +2185,20 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinIfAndOrFunctionTag(
     std::string_view rawParam,
     const EvaluationContext& context,
     int depth) const {
+    const auto branch = SelectIfAndOrBranch(rawParam, context, depth);
+    return branch ? ExpandTextRecursive(*branch, context, depth + 1) : std::string();
+}
+
+std::optional<std::string_view> TagsModule::Impl::SelectIfAndOrBranch(
+    std::string_view rawParam,
+    const EvaluationContext& context,
+    int depth) const {
     const IfAndOrSplitResult split = SplitIfAndOrParam(rawParam);
     if (!split.valid) {
         if (context.allowSideEffects && binderModule_) {
             NotifyTagError(UiSettings::Instance().Text(UiText::ToastIfAndOrInvalidSyntax), 2800.0);
         }
-        return std::string();
+        return std::nullopt;
     }
 
     const std::string trimmedCondition(TrimAsciiWhitespace(split.condition));
@@ -2236,7 +2206,7 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinIfAndOrFunctionTag(
         if (context.allowSideEffects && binderModule_) {
             NotifyTagError(UiSettings::Instance().Text(UiText::ToastIfAndOrEmptyCondition), 2800.0);
         }
-        return std::string();
+        return std::nullopt;
     }
 
     EvaluationContext conditionContext = context;
@@ -2250,11 +2220,10 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinIfAndOrFunctionTag(
                 UiSettings::Instance().Format(UiText::ToastIfAndOrConditionFailed, conditionError.c_str()),
                 3200.0);
         }
-        return std::string();
+        return std::nullopt;
     }
 
-    const std::string_view branch = *conditionResult ? split.whenTrue : split.whenFalse;
-    return ExpandTextRecursive(branch, context, depth + 1);
+    return *conditionResult ? split.whenTrue : split.whenFalse;
 }
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinTimefFunctionTag(

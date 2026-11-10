@@ -110,11 +110,6 @@ std::uint32_t SampApi::VersionedOffset::Get(Version version) const {
     }
 }
 
-void SampApi::attachModules(TextTransformCallback changeTagsCallback) {
-    textTransformCallback_ = std::move(changeTagsCallback);
-    debuglog::WriteInfo("SampApi::attachModules callback configured");
-}
-
 bool SampApi::hasSampfuncs() const {
     return GetModuleHandleA("SAMPFUNCS.asi") != nullptr;
 }
@@ -949,29 +944,16 @@ std::uintptr_t SampApi::GetAddress(const VersionedOffset& offset) const {
     return relative == 0 ? 0 : ModuleBase() + relative;
 }
 
-std::string SampApi::PrepareOutgoingText(std::string_view text, bool alreadyDecoded, bool applyTransform) const {
-    std::string utf8Text = alreadyDecoded ? textencoding::GameToUtf8(text) : std::string(text);
-    if (applyTransform) {
-        utf8Text = ApplyTextTransform(utf8Text);
-    }
-    return textencoding::Utf8ToGame(utf8Text);
+std::string SampApi::PrepareOutgoingText(std::string_view text, bool alreadyDecoded) const {
+    return alreadyDecoded
+        ? textencoding::Utf8ToGame(textencoding::GameToUtf8(text))
+        : textencoding::Utf8ToGame(text);
 }
 
 std::string SampApi::PrepareIncomingText(std::string_view text) const {
     return textencoding::GameToUtf8(text);
 }
 
-std::string SampApi::ApplyTextTransform(std::string_view utf8Text) const {
-    if (!textTransformCallback_) {
-        return std::string(utf8Text);
-    }
-
-    try {
-        return textTransformCallback_(utf8Text);
-    } catch (...) {
-        return std::string(utf8Text);
-    }
-}
 
 std::uintptr_t SampApi::GetCurrentDialogListBoxPointer() {
     if (!isDialogActive() || !isDialogListStyle(GetCurrentDialogStyle())) {

@@ -1,5 +1,6 @@
 #include "variables_picker_ui.h"
 
+#include "text_encoding.h"
 #include "ui_icons.h"
 
 #include <imgui_internal.h>
@@ -223,16 +224,7 @@ bool InputTextMultilineString(
         &userData);
 }
 
-std::string ToLowerAscii(std::string_view value) {
-    std::string lowered;
-    lowered.reserve(value.size());
-    for (const unsigned char ch : value) {
-        lowered.push_back(static_cast<char>(std::tolower(ch)));
-    }
-    return lowered;
-}
-
-std::string TrimAscii(std::string_view value) {
+std::string_view TrimAscii(std::string_view value) {
     std::size_t begin = 0;
     while (begin < value.size() && std::isspace(static_cast<unsigned char>(value[begin])) != 0) {
         ++begin;
@@ -241,7 +233,7 @@ std::string TrimAscii(std::string_view value) {
     while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1])) != 0) {
         --end;
     }
-    return std::string(value.substr(begin, end - begin));
+    return value.substr(begin, end - begin);
 }
 
 bool DecodeFirstUtf8Codepoint(std::string_view text, ImWchar& outCodepoint) {
@@ -608,7 +600,7 @@ bool EntryMatchesCategory(const Entry& entry, Category category) {
     return entry.category == category;
 }
 
-std::string BuildSearchBlob(const Entry& entry, UiSettings& ui) {
+std::wstring BuildSearchBlob(const Entry& entry, UiSettings& ui) {
     std::string haystack;
     haystack.reserve(entry.name.size() + entry.token.size() + entry.example.size() + 96);
     haystack += entry.name;
@@ -620,7 +612,7 @@ std::string BuildSearchBlob(const Entry& entry, UiSettings& ui) {
     haystack += CategoryLabel(entry.category, ui);
     haystack.push_back(' ');
     haystack += EntryDescription(entry, ui);
-    return ToLowerAscii(haystack);
+    return textencoding::FoldUtf8(haystack);
 }
 
 void EnsureSearchBlobCache(const std::vector<Entry>& entries, State& state, UiSettings& ui, std::size_t entriesHash) {
@@ -639,24 +631,8 @@ void EnsureSearchBlobCache(const std::vector<Entry>& entries, State& state, UiSe
     state.searchBlobLanguageCache = ui.Language();
 }
 
-bool EntryMatchesSearch(
-    const Entry& entry,
-    std::string_view loweredQuery,
-    UiSettings& ui,
-    const std::string* cachedSearchBlob) {
-    if (loweredQuery.empty()) {
-        return true;
-    }
-
-    if (cachedSearchBlob) {
-        return cachedSearchBlob->find(loweredQuery) != std::string::npos;
-    }
-    return BuildSearchBlob(entry, ui).find(loweredQuery) != std::string::npos;
-}
-
 const std::vector<int>& VisibleIndices(const std::vector<Entry>& entries, State& state, UiSettings& ui, std::size_t entriesHash) {
-    const std::string query = ToLowerAscii(TrimAscii(state.search));
-    EnsureSearchBlobCache(entries, state, ui, entriesHash);
+    const std::string_view query = TrimAscii(state.search);
     if (state.visibleEntriesHash == entriesHash
         && state.visibleSearchCache == query
         && state.visibleCategoryCache == state.activeCategory
@@ -670,12 +646,14 @@ const std::vector<int>& VisibleIndices(const std::vector<Entry>& entries, State&
     state.visibleLanguageCache = ui.Language();
     state.visibleCache.clear();
     state.visibleCache.reserve(entries.size());
+    const std::wstring foldedQuery = textencoding::FoldUtf8(query);
+    if (!foldedQuery.empty()) {
+        EnsureSearchBlobCache(entries, state, ui, entriesHash);
+    }
     for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
-        const Entry& entry = entries[static_cast<std::size_t>(i)];
-        const std::string* cachedSearchBlob = static_cast<std::size_t>(i) < state.searchBlobCache.size()
-            ? &state.searchBlobCache[static_cast<std::size_t>(i)]
-            : nullptr;
-        if (EntryMatchesCategory(entry, state.activeCategory) && EntryMatchesSearch(entry, query, ui, cachedSearchBlob)) {
+        const std::size_t index = static_cast<std::size_t>(i);
+        if (EntryMatchesCategory(entries[index], state.activeCategory)
+            && (foldedQuery.empty() || state.searchBlobCache[index].find(foldedQuery) != std::wstring::npos)) {
             state.visibleCache.push_back(i);
         }
     }

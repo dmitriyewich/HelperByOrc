@@ -1,9 +1,9 @@
 #include "text_encoding.h"
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -174,6 +174,26 @@ bool IsAscii(std::string_view text) {
     return true;
 }
 
+std::wstring FoldUtf8(std::string_view text) {
+    if (text.empty()) {
+        return {};
+    }
+    if (text.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        std::wstring wide = DecodeMultiByte(text, CP_UTF8, MB_ERR_INVALID_CHARS);
+        if (!wide.empty()
+            && CharLowerBuffW(wide.data(), static_cast<DWORD>(wide.size())) == wide.size()) {
+            return wide;
+        }
+    }
+
+    std::wstring fallback;
+    fallback.reserve(text.size());
+    for (const unsigned char ch : text) {
+        fallback.push_back(static_cast<wchar_t>(std::tolower(ch)));
+    }
+    return fallback;
+}
+
 std::string AnsiToUtf8(std::string_view text, unsigned int codePage) {
     if (text.empty()) {
         return {};
@@ -215,6 +235,18 @@ std::string GameToUtf8(std::string_view text) {
     return AnsiToUtf8(text, kCp1251);
 }
 
+bool IsSampColorName(std::string_view text) {
+    if (text.size() != 6 && text.size() != 8) {
+        return false;
+    }
+    for (const char ch : text) {
+        if ((ch < '0' || ch > '9') && (ch < 'A' || ch > 'F') && (ch < 'a' || ch > 'f')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::string Utf8ToGame(std::string_view text) {
     const auto detected = Detect(text);
     if (detected == EncodingGuess::Empty) {
@@ -250,6 +282,56 @@ std::string GxtToUtf8(std::string_view text) {
         ch = static_cast<char>(kGxtToCp1251[static_cast<unsigned char>(ch)]);
     }
     return AnsiToUtf8(cp1251, kCp1251);
+}
+
+bool WriteClipboardText(std::string_view text, HWND owner, bool allowCp1251) {
+    if (text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())
+        || text.find('\0') != std::string_view::npos) {
+        return false;
+    }
+
+    std::wstring wide = DecodeMultiByte(text, CP_UTF8, MB_ERR_INVALID_CHARS);
+    if (!text.empty() && wide.empty()) {
+        if (!allowCp1251) {
+            return false;
+        }
+        wide = DecodeMultiByte(text, kCp1251, 0);
+        if (wide.empty()) {
+            return false;
+        }
+    }
+
+    if (!owner) {
+        owner = GetActiveWindow();
+    }
+    DWORD ownerProcess = 0;
+    if (!owner || !GetWindowThreadProcessId(owner, &ownerProcess) || ownerProcess != GetCurrentProcessId()) {
+        return false;
+    }
+
+    const std::size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
+    const HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!handle) {
+        return false;
+    }
+    auto* const destination = static_cast<wchar_t*>(GlobalLock(handle));
+    if (!destination) {
+        GlobalFree(handle);
+        return false;
+    }
+    std::copy_n(wide.c_str(), wide.size() + 1, destination);
+    GlobalUnlock(handle);
+
+    if (!OpenClipboard(owner)) {
+        GlobalFree(handle);
+        return false;
+    }
+    const bool written = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, handle);
+    CloseClipboard();
+    if (!written) {
+        GlobalFree(handle);
+    }
+    return written;
 }
 
 } // namespace textencoding

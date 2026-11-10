@@ -45,7 +45,8 @@ bool EqualsAsciiNoCase(std::string_view left, std::string_view right) {
 }
 
 std::string ProtectWaitIfPlayerSelectors(std::string_view source) {
-    constexpr std::array<std::pair<std::string_view, std::string_view>, 4> selectors{
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 5> selectors{
+        std::pair{ std::string_view{ "{id}" }, std::string_view{ "__waitif_myid" } },
         std::pair{ std::string_view{ "{myid}" }, std::string_view{ "__waitif_myid" } },
         std::pair{ std::string_view{ "{targetid}" }, std::string_view{ "__waitif_targetid" } },
         std::pair{ std::string_view{ "{closestid}" }, std::string_view{ "__waitif_closestid" } },
@@ -54,20 +55,39 @@ std::string ProtectWaitIfPlayerSelectors(std::string_view source) {
 
     std::string result;
     result.reserve(source.size());
+    char quote = '\0';
+    std::size_t nestedTagDepth = 0;
     for (std::size_t offset = 0; offset < source.size();) {
-        bool replaced = false;
-        for (const auto& [token, sentinel] : selectors) {
-            if (offset + token.size() <= source.size()
-                && EqualsAsciiNoCase(source.substr(offset, token.size()), token)) {
-                result.append(sentinel);
-                offset += token.size();
-                replaced = true;
-                break;
+        const char ch = source[offset];
+        if (quote != '\0') {
+            result.push_back(ch);
+            ++offset;
+            if (ch == '\\' && offset < source.size()) {
+                result.push_back(source[offset++]);
+            } else if (ch == quote) {
+                quote = '\0';
+            }
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            quote = ch;
+        } else if (ch == '[') {
+            ++nestedTagDepth;
+        } else if (ch == ']' && nestedTagDepth != 0) {
+            --nestedTagDepth;
+        }
+        if (ch == '{' && nestedTagDepth == 0) {
+            const auto selector = std::find_if(selectors.begin(), selectors.end(), [&](const auto& entry) {
+                return EqualsAsciiNoCase(source.substr(offset, entry.first.size()), entry.first);
+            });
+            if (selector != selectors.end()) {
+                result.append(selector->second);
+                offset += selector->first.size();
+                continue;
             }
         }
-        if (!replaced) {
-            result.push_back(source[offset++]);
-        }
+        result.push_back(ch);
+        ++offset;
     }
     return result;
 }
@@ -78,7 +98,75 @@ bool IsWaitIfPedValid(const CPed* ped) {
         && IsPedPointerValid(const_cast<CPed*>(ped));
 }
 
+struct ModifierKeys {
+    UINT generic;
+    UINT left;
+    UINT right;
+};
+
+constexpr std::array<ModifierKeys, 3> kWaitIfModifierKeys{{
+    { VK_SHIFT, VK_LSHIFT, VK_RSHIFT },
+    { VK_CONTROL, VK_LCONTROL, VK_RCONTROL },
+    { VK_MENU, VK_LMENU, VK_RMENU },
+}};
+
 } // namespace
+
+void TagsModule::Impl::ObserveWindowInput(UINT message, WPARAM wparam, LPARAM lparam, bool foreground) {
+    if (message == WM_ACTIVATE || message == WM_ACTIVATEAPP
+        || message == WM_SETFOCUS || message == WM_KILLFOCUS) {
+        waitIfModifierDownMasks_.fill(std::nullopt);
+        const std::uint64_t stamp = waitIfWindowSequence_.load(std::memory_order_relaxed) + 1;
+        waitIfInputFocusSequence_.store(stamp, std::memory_order_relaxed);
+        waitIfWindowSequence_.store(stamp, std::memory_order_release);
+        return;
+    }
+    const auto key = hotkeys::GetMessageKeyInfo(message, wparam);
+    const auto flags = static_cast<std::uintptr_t>(lparam);
+    if (!foreground || !key
+        || ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) && (flags & (1u << 30)) != 0)) {
+        return;
+    }
+    const std::uint64_t stamp = waitIfWindowSequence_.load(std::memory_order_relaxed) + 1;
+    const auto record = [this, stamp, down = key->isDown](UINT code) {
+        WaitIfInputSequence& sequence = waitIfInputSequences_[code];
+        (down ? sequence.presses : sequence.releases).store(stamp, std::memory_order_relaxed);
+    };
+
+    for (std::size_t i = 0; i < kWaitIfModifierKeys.size(); ++i) {
+        const ModifierKeys& keys = kWaitIfModifierKeys[i];
+        if (key->keyCode != keys.generic) {
+            continue;
+        }
+        bool right = (flags & (1u << 24)) != 0;
+        if (wparam == keys.left || wparam == keys.right) {
+            right = wparam == keys.right;
+        } else if (keys.generic == VK_SHIFT) {
+            const UINT scanCode = static_cast<UINT>((flags >> 16) & 0xFF);
+            right = ::MapVirtualKeyW(scanCode, MAPVK_VSC_TO_VK_EX) == VK_RSHIFT;
+        }
+        record(right ? keys.right : keys.left);
+
+        const std::uint8_t bit = right ? 2 : 1;
+        std::optional<std::uint8_t>& savedMask = waitIfModifierDownMasks_[i];
+        if (!savedMask.has_value()) {
+            const UINT otherKey = right ? keys.left : keys.right;
+            const bool otherDown = (::GetKeyState(static_cast<int>(otherKey)) & 0x8000) != 0;
+            savedMask = static_cast<std::uint8_t>(
+                (otherDown ? (right ? 1 : 2) : 0) | (key->isDown ? 0 : bit));
+        }
+        const std::uint8_t previous = *savedMask;
+        const auto current = static_cast<std::uint8_t>(key->isDown ? (previous | bit) : (previous & ~bit));
+        savedMask = current;
+        if ((previous != 0) != (current != 0)) {
+            record(keys.generic);
+        }
+        waitIfWindowSequence_.store(stamp, std::memory_order_release);
+        return;
+    }
+    record(key->keyCode);
+    waitIfWindowSequence_.store(stamp, std::memory_order_release);
+}
 
 class TagsModule::Impl::WaitIfResolver final : public waitif::Resolver {
 public:
@@ -93,37 +181,12 @@ public:
     void BeginEvaluation() {
         conditionContext_ = {};
         keyInputAvailable_ = owner_.binderModule_ && owner_.binderModule_->IsGameInputForeground();
-        if (!keyInputAvailable_) {
-            for (WaitIfKeyState& key : state_.keys) {
-                key.initialized = false;
-                key.previousDown = false;
-                key.currentDown = false;
-                key.pressed = false;
-                key.released = false;
-            }
-            return;
-        }
-        if (state_.keySampleGeneration == owner_.tickGeneration_) {
-            return;
-        }
-        state_.keySampleGeneration = owner_.tickGeneration_;
-        for (WaitIfKeyState& key : state_.keys) {
-            if (key.initialized) {
-                key.previousDown = key.currentDown;
-            }
-            const SHORT sample = ::GetAsyncKeyState(static_cast<int>(key.keyCode));
-            key.currentDown = (sample & 0x8000) != 0;
-            if (!key.initialized) {
-                key.initialized = true;
-                key.previousDown = key.currentDown;
-                key.pressed = false;
-                key.released = false;
-                continue;
-            }
-            const bool pressedSinceLastSample = (sample & 0x0001) != 0;
-            key.pressed = (!key.previousDown && key.currentDown) || pressedSinceLastSample;
-            key.released = (key.previousDown && !key.currentDown)
-                || (!key.previousDown && !key.currentDown && pressedSinceLastSample);
+        conditionContext_.gameWindowForeground = keyInputAvailable_;
+        if (keyInputAvailable_) {
+            const std::uint64_t current = owner_.waitIfWindowSequence_.load(std::memory_order_acquire);
+            const std::uint64_t focus = owner_.waitIfInputFocusSequence_.load(std::memory_order_relaxed);
+            keySequenceBegin_ = std::max(state_.lastInputSequence, focus);
+            state_.lastInputSequence = current;
         }
     }
 
@@ -288,7 +351,7 @@ public:
             return Boolean(plugin::Command<plugin::Commands::IS_CHAR_ON_FOOT>(mutablePed));
         }
         if (name == "charisdriver" || name == "charispassenger") {
-            const CVehicle* const vehicle = ValidVehicle(ped);
+            const CVehicle* const vehicle = FindOccupiedVehicle(ped);
             if (!vehicle) {
                 return Boolean(false);
             }
@@ -323,7 +386,7 @@ public:
             return Number(speed);
         }
 
-        const CVehicle* const vehicle = ValidVehicle(ped);
+        const CVehicle* const vehicle = FindOccupiedVehicle(ped);
         if (name == "charincar" || name == "charinboat" || name == "charinheli"
             || name == "charinplane" || name == "charinfakeplane" || name == "charintrain" || name == "charinbike"
             || name == "charinbicycle" || name == "charinquadbike" || name == "charinmonstertruck") {
@@ -464,10 +527,6 @@ private:
         return api.GetIDByName(selector.string);
     }
 
-    static const CVehicle* ValidVehicle(const CPed* ped) {
-        return ped && IsVehiclePointerValid(ped->m_pVehicle) ? ped->m_pVehicle : nullptr;
-    }
-
     waitif::ResolveResult ResolveKey(
         std::string_view name,
         std::span<const waitif::Value> arguments) {
@@ -482,34 +541,21 @@ private:
         if (!keyCode.has_value()) {
             return waitif::ResolveResult::InvalidArguments("virtual-key code must be 1..255");
         }
-
-        auto it = std::find_if(state_.keys.begin(), state_.keys.end(), [&](const WaitIfKeyState& key) {
-            return key.keyCode == static_cast<unsigned int>(*keyCode);
-        });
-        if (it == state_.keys.end()) {
-            WaitIfKeyState key;
-            key.keyCode = static_cast<unsigned int>(*keyCode);
-            const SHORT sample = ::GetAsyncKeyState(*keyCode);
-            key.initialized = true;
-            key.currentDown = (sample & 0x8000) != 0;
-            key.previousDown = key.currentDown;
-            state_.keys.push_back(key);
-            it = std::prev(state_.keys.end());
+        if (name == "iskeydown") {
+            return Boolean((::GetAsyncKeyState(*keyCode) & 0x8000) != 0);
         }
 
-        if (name == "waskeypressed") {
-            return Boolean(it->pressed);
-        }
-        if (name == "waskeyreleased") {
-            return Boolean(it->released);
-        }
-        return Boolean(it->currentDown);
+        const WaitIfInputSequence& sequence = owner_.waitIfInputSequences_[static_cast<unsigned int>(*keyCode)];
+        const auto& edge = name == "waskeypressed" ? sequence.presses : sequence.releases;
+        const std::uint64_t stamp = edge.load(std::memory_order_relaxed);
+        return Boolean(stamp > keySequenceBegin_ && stamp <= state_.lastInputSequence);
     }
 
     const Impl& owner_;
     EvaluationContext context_;
     WaitIfRuntimeState& state_;
     ConditionRuntimeContext conditionContext_{};
+    std::uint64_t keySequenceBegin_ = 0;
     bool keyInputAvailable_ = false;
 };
 
@@ -591,6 +637,7 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinWaitIfFunctionTag(
             state.preparedExpression.find('{') != std::string::npos
             || state.preparedExpression.find('[') != std::string::npos;
         state.startedAtMs = GetTickCount64();
+        state.lastInputSequence = waitIfWindowSequence_.load(std::memory_order_acquire);
         waitIfRuntimeStates_.push_back(std::move(state));
         stateIt = std::prev(waitIfRuntimeStates_.end());
     }
@@ -610,7 +657,7 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinWaitIfFunctionTag(
 
     EvaluationContext pureContext = context;
     pureContext.allowSideEffects = false;
-    pureContext.runningBindRuntimeId = 0;
+    pureContext.cursorIntents = nullptr;
     std::string expandedStorage;
     std::string_view expanded = state.preparedExpression;
     if (state.hasNestedTags) {

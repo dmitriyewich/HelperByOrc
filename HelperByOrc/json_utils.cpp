@@ -9,8 +9,6 @@
 namespace jsonutil {
 namespace {
 
-constexpr std::size_t kMaxJsonNestingDepth = 128;
-
 std::string EscapeJsonString(std::string_view value) {
     std::string result;
     result.reserve(value.size() + 8);

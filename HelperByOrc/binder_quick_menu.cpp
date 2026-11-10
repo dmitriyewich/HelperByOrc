@@ -38,30 +38,6 @@ BinderModule::Impl::QuickMenuVisibilitySnapshot& BinderModule::Impl::BuildQuickM
     snapshot.visibleCategories.clear();
     snapshot.visibleCategories.reserve(categories.size());
 
-    bool rebuildHotkeyIndex = snapshot.indexedOrderIds.size() != hotkeys.size();
-    if (!rebuildHotkeyIndex) {
-        for (std::size_t index = 0; index < hotkeys.size(); ++index) {
-            if (snapshot.indexedOrderIds[index] != hotkeys[index].orderId) {
-                rebuildHotkeyIndex = true;
-                break;
-            }
-        }
-    }
-    if (rebuildHotkeyIndex) {
-        snapshot.indexedOrderIds.clear();
-        snapshot.indexedOrderIds.reserve(hotkeys.size());
-        snapshot.hotkeyIndexByOrderId.clear();
-        snapshot.hotkeyIndexByOrderId.reserve(hotkeys.size());
-        for (std::size_t index = 0; index < hotkeys.size(); ++index) {
-            snapshot.indexedOrderIds.push_back(hotkeys[index].orderId);
-            if (!hotkeys[index].orderId.empty()) {
-                snapshot.hotkeyIndexByOrderId.try_emplace(
-                    hotkeys[index].orderId,
-                    static_cast<int>(index));
-            }
-        }
-    }
-
     snapshot.liveFolders.clear();
     const auto collectLiveFolders = [&](const auto& self,
                                         const std::vector<std::unique_ptr<FolderNode>>& folders) -> void {
@@ -163,14 +139,11 @@ bool BinderModule::Impl::QuickMenuDirectoryHasVisibleEntries(
     const std::vector<ExplorerItem>& items = folder ? folder->items : category.rootItems;
     for (const ExplorerItem& item : items) {
         if (item.kind == ExplorerItemKind::Bind) {
-            const auto indexIt = snapshot.hotkeyIndexByOrderId.find(item.key);
-            if (indexIt != snapshot.hotkeyIndexByOrderId.end()) {
-                const int index = indexIt->second;
-                if (hotkeys[static_cast<std::size_t>(index)].categoryId == category.id
-                    && IsQuickMenuHotkeyVisible(index, context, snapshot)) {
-                    visible = true;
-                    break;
-                }
+            const int index = FindHotkeyIndexByOrderId(item.key);
+            if (index >= 0 && hotkeys[static_cast<std::size_t>(index)].categoryId == category.id
+                && IsQuickMenuHotkeyVisible(index, context, snapshot)) {
+                visible = true;
+                break;
             }
             continue;
         }
@@ -194,7 +167,11 @@ bool BinderModule::Impl::QuickMenuDirectoryHasVisibleEntries(
 }
 
 void BinderModule::Impl::CenterQuickMenuCursorOnGameWindow() {
-    HWND hwnd = ::GetForegroundWindow();
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return;
+    }
+    ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const HWND hwnd = viewport ? reinterpret_cast<HWND>(viewport->PlatformHandle) : nullptr;
     if (hwnd == nullptr) {
         return;
     }
@@ -218,11 +195,7 @@ void BinderModule::Impl::CenterQuickMenuCursorOnGameWindow() {
         return;
     }
 
-    quickMenuMouseClientPos = ImVec2(static_cast<float>(clientPoint.x), static_cast<float>(clientPoint.y));
-    quickMenuMouseClientPosValid = true;
-    if (ImGui::GetCurrentContext() != nullptr) {
-        ImGui::GetIO().AddMousePosEvent(quickMenuMouseClientPos.x, quickMenuMouseClientPos.y);
-    }
+    ImGui::GetIO().AddMousePosEvent(static_cast<float>(clientPoint.x), static_cast<float>(clientPoint.y));
     debuglog::WriteInfo(
         "[ui] quickmenu cursor centered hwnd=%p client=(%ld,%ld) screen=(%ld,%ld)",
         hwnd,
@@ -238,16 +211,70 @@ void BinderModule::Impl::ResetQuickMenuVisualState() {
     quickMenuMouseEventPending = false;
     quickMenuMouseEventInside = false;
     quickMenuCloseAfterMouseFrame = false;
-    quickMenuMouseClientPosValid = false;
+    quickMenuPressedRuntimeId = 0;
+    quickMenuReleasedRuntimeId = 0;
     quickMenuHitItems.clear();
     quickMenuCategoryTabsRevisionSeen = std::numeric_limits<std::uint64_t>::max();
     quickMenuRenderedCategoryId.clear();
     quickMenuPos = ImVec2(0.0f, 0.0f);
 }
 
+void BinderModule::Impl::TrackQuickMenuMouseButton(UINT message, const ImVec2& clientPos) {
+    const bool down = message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK;
+    if ((!down && message != WM_LBUTTONUP) || ImGui::GetCurrentContext() == nullptr) {
+        return;
+    }
+
+    std::uint64_t hitRuntimeId = 0;
+    if (!quickMenuHitItems.empty()) {
+        ImGuiContext& context = *ImGui::GetCurrentContext();
+        ImGuiWindow* modal = ImGui::GetTopMostPopupModal();
+        // Resolve the top window at the event's coordinates in the last drawn frame.
+        // ImGui's hovered ID can lag behind the mouse or belong to a row that moved.
+        for (int index = context.Windows.Size - 1; index >= 0; --index) {
+            ImGuiWindow* window = context.Windows[index];
+            if (!window->Active || window->Hidden || (window->Flags & ImGuiWindowFlags_NoMouseInputs)
+                || !window->OuterRectClipped.Contains(clientPos)) {
+                continue;
+            }
+            ImGuiWindow* focusedRoot = context.NavWindow ? context.NavWindow->RootWindow : nullptr;
+            const bool sameCascade = focusedRoot
+                && (focusedRoot->Flags & ImGuiWindowFlags_ChildMenu)
+                && ImGui::IsWindowWithinBeginStackOf(focusedRoot, window->RootWindow);
+            if ((!modal || ImGui::IsWindowWithinBeginStackOf(window, modal))
+                && ImGui::IsWindowContentHoverable(
+                    window, sameCascade ? ImGuiHoveredFlags_AllowWhenBlockedByPopup : ImGuiHoveredFlags_None)) {
+                for (const QuickMenuHitItem& item : quickMenuHitItems) {
+                    if (item.window == window && item.rect.Contains(clientPos)) {
+                        hitRuntimeId = item.runtimeId;
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    if (down) {
+        quickMenuPressedRuntimeId = hitRuntimeId;
+    } else {
+        if (hitRuntimeId == quickMenuPressedRuntimeId && hitRuntimeId != 0) {
+            quickMenuReleasedRuntimeId = hitRuntimeId;
+        } else if (quickMenuPressedRuntimeId != 0) {
+            debuglog::WriteInfo(
+                "[ui] quickmenu click canceled pressed=%llu released=%llu",
+                static_cast<unsigned long long>(quickMenuPressedRuntimeId),
+                static_cast<unsigned long long>(hitRuntimeId));
+        }
+        quickMenuPressedRuntimeId = 0;
+    }
+}
+
 void BinderModule::Impl::UpdateQuickMenuState() {
-    if (capture.Active()) {
+    if (WantsInputCapture() || (waitForBindHotkeysRelease && !pressedKeys.empty())) {
         quickMenuOpen = false;
+        quickMenuReopenBlocked = IsQuickMenuComboPressed();
+        quickMenuToggleLatch = false;
         ResetQuickMenuVisualState();
         return;
     }
@@ -260,7 +287,6 @@ void BinderModule::Impl::UpdateQuickMenuState() {
     }
 
     const bool comboHeld = IsQuickMenuComboPressed();
-    const bool mouseButtonHeld = IsQuickMenuMouseButtonHeld();
     quickMenuCloseAfterMouseFrame = false;
     if (quickMenuReopenBlocked) {
         quickMenuOpen = false;
@@ -284,11 +310,10 @@ void BinderModule::Impl::UpdateQuickMenuState() {
             if (!quickMenuOpen) {
                 quickMenuOpen = VisibleQuickMenuEntriesExist();
             }
-        } else if (quickMenuOpen && (quickMenuMouseEventPending || mouseButtonHeld)) {
-            quickMenuOpen = true;
-            quickMenuCloseAfterMouseFrame = !mouseButtonHeld;
-        } else {
-            quickMenuOpen = false;
+        } else if (quickMenuOpen) {
+            const bool mouseButtonHeld = IsQuickMenuMouseButtonHeld();
+            quickMenuOpen = quickMenuMouseEventPending || mouseButtonHeld;
+            quickMenuCloseAfterMouseFrame = quickMenuOpen && !mouseButtonHeld;
         }
     }
 
@@ -306,10 +331,6 @@ void BinderModule::Impl::DrawQuickMenu() {
     QuickMenuVisibilitySnapshot& visibility = BuildQuickMenuVisibilitySnapshot(context);
     const std::vector<const BinderCategory*>& visibleCategories = visibility.visibleCategories;
 
-    const auto findHotkeyIndex = [&](const std::string& orderId) {
-        const auto it = visibility.hotkeyIndexByOrderId.find(orderId);
-        return it == visibility.hotkeyIndexByOrderId.end() ? -1 : it->second;
-    };
     const auto hotkeyVisible = [&](const int index) {
         return IsQuickMenuHotkeyVisible(index, context, visibility);
     };
@@ -369,26 +390,19 @@ void BinderModule::Impl::DrawQuickMenu() {
 
     const bool persistentOpen = quickMenuActivationMode == QuickMenuActivationMode::Toggle;
     bool windowOpen = true;
-    int selectedHotkeyIndex = -1;
     quickMenuHitItems.clear();
 
     const auto recordQuickMenuHit = [&](const int index) {
+        if (!ImGui::IsItemVisible()) {
+            return;
+        }
+        ImGuiWindow* window = ImGui::GetCurrentWindowRead();
         ImRect rect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-        if (ImGuiWindow* window = ImGui::GetCurrentWindowRead()) {
-            rect.Min.x = std::min(rect.Min.x, window->WorkRect.Min.x);
-            rect.Max.x = std::max(rect.Max.x, window->WorkRect.Max.x);
-        }
-        rect.Expand(ImVec2(ScaleUi(2.0f), ScaleUi(1.0f)));
-        quickMenuHitItems.push_back({ rect, index });
-    };
-    const auto findManualQuickMenuHit = [&]() {
-        const ImVec2 mouse = quickMenuMouseClientPosValid ? quickMenuMouseClientPos : ImGui::GetIO().MousePos;
-        for (auto it = quickMenuHitItems.rbegin(); it != quickMenuHitItems.rend(); ++it) {
-            if (it->hotkeyIndex >= 0 && it->rect.Contains(mouse)) {
-                return it->hotkeyIndex;
-            }
-        }
-        return -1;
+        rect.Min.x = std::min(rect.Min.x, window->WorkRect.Min.x);
+        rect.Max.x = std::max(rect.Max.x, window->WorkRect.Max.x);
+        rect.Expand(ImVec2(ScaleUi(2.0f), 0.0f));
+        rect.ClipWith(window->ClipRect);
+        quickMenuHitItems.push_back({ rect, window, hotkeys[static_cast<std::size_t>(index)].runtimeId });
     };
 
     const auto closeQuickMenuForSelection = [&]() {
@@ -603,15 +617,11 @@ void BinderModule::Impl::DrawQuickMenu() {
             visibleLabel,
             idPrefix,
             std::to_string(index));
-        const bool activated = depth == 0
-            ? ImGui::MenuItem(label.c_str(), nullptr, false, true)
-            : ImGui::MenuItem(label.c_str(), visibleShortcut.empty() ? nullptr : visibleShortcut.c_str(), false, true);
+        ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
+        ImGui::MenuItem(label.c_str(), depth == 0 || visibleShortcut.empty() ? nullptr : visibleShortcut.c_str());
+        ImGui::PopItemFlag();
         recordQuickMenuHit(index);
         showClippedItemTooltip(fullLabel, visibleLabel, shortcut, visibleShortcut);
-        if (activated) {
-            selectedHotkeyIndex = index;
-            return;
-        }
         if (depth == 0) {
             drawShortcutInLastItem(visibleShortcut, rightX);
         }
@@ -634,12 +644,9 @@ void BinderModule::Impl::DrawQuickMenu() {
             visibleLabel,
             idPrefix,
             std::to_string(index));
-        const bool activated = ImGui::Selectable(label.c_str(), false);
+        ImGui::Selectable(label.c_str(), false);
         recordQuickMenuHit(index);
         showClippedItemTooltip(fullLabel, visibleLabel, shortcut, visibleShortcut);
-        if (activated) {
-            selectedHotkeyIndex = index;
-        }
         drawShortcutInLastItem(visibleShortcut, rightX);
     };
 
@@ -654,11 +661,8 @@ void BinderModule::Impl::DrawQuickMenu() {
         };
 
         for (const ExplorerItem& item : items) {
-            if (selectedHotkeyIndex >= 0) {
-                return;
-            }
             if (item.kind == ExplorerItemKind::Bind) {
-                const int index = findHotkeyIndex(item.key);
+                const int index = FindHotkeyIndexByOrderId(item.key);
                 if (index >= 0 && hotkeys[static_cast<std::size_t>(index)].categoryId == category.id && hotkeyVisible(index)) {
                     drawSeparatorBeforeRow();
                     drawCascadeHotkey(index, idPrefix, depth);
@@ -701,11 +705,8 @@ void BinderModule::Impl::DrawQuickMenu() {
         };
 
         for (const ExplorerItem& item : items) {
-            if (selectedHotkeyIndex >= 0) {
-                return;
-            }
             if (item.kind == ExplorerItemKind::Bind) {
-                const int index = findHotkeyIndex(item.key);
+                const int index = FindHotkeyIndexByOrderId(item.key);
                 if (index >= 0 && hotkeys[static_cast<std::size_t>(index)].categoryId == category.id && hotkeyVisible(index)) {
                     drawSeparatorBeforeRow();
                     drawTreeHotkey(index, "qm_tree_bind_");
@@ -756,15 +757,13 @@ void BinderModule::Impl::DrawQuickMenu() {
     const bool closeAfterMouseFrame = quickMenuCloseAfterMouseFrame;
     const bool mouseEventInside = quickMenuMouseEventInside;
     const bool comboHeldNow = IsQuickMenuComboPressed();
-    if (categorySelectionConsumed) {
-        selectedHotkeyIndex = -1;
-    }
-    const int manualHitIndex = categorySelectionConsumed ? -1 : findManualQuickMenuHit();
-    const bool manualHit = manualHitIndex >= 0;
+    const std::uint64_t releasedRuntimeId = std::exchange(quickMenuReleasedRuntimeId, 0);
+    const bool manualHit = !categorySelectionConsumed && releasedRuntimeId != 0
+        && std::any_of(quickMenuHitItems.begin(), quickMenuHitItems.end(), [&](const QuickMenuHitItem& item) {
+            return item.runtimeId == releasedRuntimeId;
+        });
+    const int selectedHotkeyIndex = manualHit ? FindHotkeyIndexByRuntimeId(releasedRuntimeId) : -1;
     const bool imguiHovered = quickMenuWindowHovered || ImGui::IsAnyItemHovered();
-    if (selectedHotkeyIndex < 0 && manualHit && io.MouseReleased[0]) {
-        selectedHotkeyIndex = manualHitIndex;
-    }
     if (!categorySelectionConsumed
         && mouseEventInside
         && selectedHotkeyIndex < 0
@@ -777,7 +776,7 @@ void BinderModule::Impl::DrawQuickMenu() {
             comboHeldNow,
             closeAfterMouseFrame,
             closeAfterMouseFrame,
-            manualHitIndex,
+            selectedHotkeyIndex,
             manualHit,
             imguiHovered);
     }
@@ -798,7 +797,7 @@ void BinderModule::Impl::DrawQuickMenu() {
             comboHeldNow,
             false,
             true,
-            manualHitIndex,
+            selectedHotkeyIndex,
             manualHit,
             imguiHovered);
         closeQuickMenuForSelection();
@@ -813,7 +812,7 @@ void BinderModule::Impl::DrawQuickMenu() {
             comboHeldNow,
             closeAfterMouseFrame,
             true,
-            manualHitIndex,
+            selectedHotkeyIndex,
             manualHit,
             imguiHovered);
         closeQuickMenuForSelection();

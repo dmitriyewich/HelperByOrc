@@ -39,9 +39,9 @@ public:
     std::string CachedInputText() const;
     std::string CachedListItem() const;
     std::string CachedListItemsJson() const;
-    std::string QueryInputText(int timeoutMs);
-    std::string QueryListItem(int timeoutMs);
-    std::string QueryListItems(int timeoutMs);
+    void RequestInputText(int timeoutMs);
+    void RequestListItem(int timeoutMs);
+    void RequestListItems(int timeoutMs);
     bool HasPendingInputTextQuery() const;
     bool HasPendingListItemQuery() const;
     bool HasPendingListItemsQuery() const;
@@ -111,7 +111,7 @@ private:
     bool EvalAnon(std::string_view code, bool logFailure) const;
     bool QueueCloseAction(int button, std::uint8_t token) const;
     std::uint32_t BeginQuery(std::string_view code, QueryKind kind, int timeoutMs);
-    std::string Query(std::string_view code, QueryKind kind, int timeoutMs, std::string fallback);
+    void RequestQuery(std::string_view code, QueryKind kind, int timeoutMs);
     void CompleteQuery(std::uint32_t requestId, std::string value);
     void PruneExpiredQueries(std::uint64_t now);
     bool HasPendingQuery(QueryKind kind) const;

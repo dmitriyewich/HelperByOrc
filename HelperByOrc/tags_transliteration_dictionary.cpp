@@ -341,24 +341,41 @@ bool TagsModule::Impl::OpenTransliterationDictionaryFile() {
             return false;
         }
 
-        std::ofstream file(transliterationDictionaryPath_, std::ios::binary | std::ios::trunc);
-        if (!file) {
-            transliterationDictionaryOpenFailed_ = true;
-            debuglog::WriteError(
-                "[tags][transliteration] dictionary template create failed path=\"%s\"",
-                transliterationDictionaryPathUtf8_.c_str());
-            return false;
-        }
-        file.write(kDictionaryTemplate.data(), static_cast<std::streamsize>(kDictionaryTemplate.size()));
-        file.close();
-        if (!file) {
-            transliterationDictionaryOpenFailed_ = true;
-            debuglog::WriteError(
-                "[tags][transliteration] dictionary template write failed path=\"%s\"",
-                transliterationDictionaryPathUtf8_.c_str());
-            return false;
+        const HANDLE file = CreateFileW(
+            transliterationDictionaryPath_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            const DWORD createError = GetLastError();
+            if (createError != ERROR_FILE_EXISTS) {
+                transliterationDictionaryOpenFailed_ = true;
+                debuglog::WriteError(
+                    "[tags][transliteration] dictionary template create failed error=%lu path=\"%s\"",
+                    static_cast<unsigned long>(createError), transliterationDictionaryPathUtf8_.c_str());
+                return false;
+            }
+        } else {
+            DWORD written = 0;
+            const DWORD size = static_cast<DWORD>(kDictionaryTemplate.size());
+            const bool success = WriteFile(file, kDictionaryTemplate.data(), size, &written, nullptr)
+                && written == size;
+            CloseHandle(file);
+            if (!success) {
+                transliterationDictionaryOpenFailed_ = true;
+                debuglog::WriteError(
+                    "[tags][transliteration] dictionary template write failed path=\"%s\"",
+                    transliterationDictionaryPathUtf8_.c_str());
+                return false;
+            }
         }
         LoadTransliterationDictionary();
+    }
+
+    if (!std::filesystem::is_regular_file(transliterationDictionaryPath_, error)) {
+        transliterationDictionaryOpenFailed_ = true;
+        debuglog::WriteError(
+            "[tags][transliteration] dictionary open requires a regular file error=%d path=\"%s\"",
+            error.value(), transliterationDictionaryPathUtf8_.c_str());
+        return false;
     }
 
     const HINSTANCE result = ShellExecuteW(

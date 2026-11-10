@@ -32,6 +32,7 @@ public:
     using PrepareFrameCallback = std::function<void(IDirect3DDevice9*)>;
     using UpdateCallback = std::function<void()>;
     using WindowMessageCallback = std::function<bool(UINT, WPARAM, LPARAM)>;
+    using WindowInputObserver = std::function<void(UINT, WPARAM, LPARAM, bool)>;
     using VisibilityCallback = std::function<bool()>;
     using FrameSurfaceCallback = std::function<FrameSurface()>;
     using GateCallback = std::function<bool()>;
@@ -43,6 +44,7 @@ public:
     void SetPrepareFrameCallback(PrepareFrameCallback callback);
     void SetUpdateCallback(UpdateCallback callback);
     void SetWindowMessageCallback(WindowMessageCallback callback);
+    void SetWindowInputObserver(WindowInputObserver observer);
     void SetAuxiliaryUiVisibleCallback(VisibilityCallback callback);
     void SetAuxiliaryInputCaptureCallback(VisibilityCallback callback);
     void SetAuxiliaryInputRoutingCallback(VisibilityCallback callback);
@@ -144,6 +146,7 @@ private:
     PrepareFrameCallback prepareFrameCallback_;
     UpdateCallback updateCallback_;
     WindowMessageCallback windowMessageCallback_;
+    WindowInputObserver windowInputObserver_;
     VisibilityCallback auxiliaryUiVisibleCallback_;
     VisibilityCallback auxiliaryInputCaptureCallback_;
     VisibilityCallback auxiliaryInputRoutingCallback_;

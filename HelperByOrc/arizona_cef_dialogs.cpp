@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cwctype>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -573,16 +574,16 @@ std::optional<bool> ArizonaCefDialogs::CachedInputFieldPresent() const {
     return cachedInputFieldPresent_;
 }
 
-std::string ArizonaCefDialogs::QueryInputText(int timeoutMs) {
-    return Query(MakeInputQueryCode(), QueryKind::InputText, timeoutMs, CachedInputText());
+void ArizonaCefDialogs::RequestInputText(int timeoutMs) {
+    RequestQuery(MakeInputQueryCode(), QueryKind::InputText, timeoutMs);
 }
 
-std::string ArizonaCefDialogs::QueryListItem(int timeoutMs) {
-    return Query(MakeListItemQueryCode(), QueryKind::ListItem, timeoutMs, CachedListItem());
+void ArizonaCefDialogs::RequestListItem(int timeoutMs) {
+    RequestQuery(MakeListItemQueryCode(), QueryKind::ListItem, timeoutMs);
 }
 
-std::string ArizonaCefDialogs::QueryListItems(int timeoutMs) {
-    return Query(MakeListItemsQueryCode(), QueryKind::ListItems, timeoutMs, CachedListItemsJson());
+void ArizonaCefDialogs::RequestListItems(int timeoutMs) {
+    RequestQuery(MakeListItemsQueryCode(), QueryKind::ListItems, timeoutMs);
 }
 
 bool ArizonaCefDialogs::HasPendingInputTextQuery() const {
@@ -818,7 +819,9 @@ bool ArizonaCefDialogs::HandleOutgoingPacket(std::uint8_t packetId, RakNetBitStr
     }
 
     const double* requestIdNumber = requestIt->second.TryNumber();
-    if (!requestIdNumber) {
+    if (!requestIdNumber || !std::isfinite(*requestIdNumber) || *requestIdNumber < 1
+        || *requestIdNumber > (std::numeric_limits<std::uint32_t>::max)()
+        || std::trunc(*requestIdNumber) != *requestIdNumber) {
         return false;
     }
 
@@ -847,6 +850,7 @@ bool ArizonaCefDialogs::HandleShowDialog(
         lastDialogInfo_.button2 = button2;
         lastDialogInfo_.text = text;
         pendingClose_ = {};
+        pendingQueries_.clear();
         cachedInputText_.clear();
         cachedListItem_ = "0";
         cachedListItemsJson_.clear();
@@ -961,7 +965,10 @@ std::uint32_t ArizonaCefDialogs::BeginQuery(std::string_view code, QueryKind kin
         if (shutdown_) {
             return 0;
         }
-        requestId = ++nextRequestId_;
+        if (++nextRequestId_ == 0) {
+            ++nextRequestId_;
+        }
+        requestId = nextRequestId_;
         pendingQueries_[requestId] = PendingQuery{
             kind,
             GetTickCount64() + static_cast<std::uint64_t>(clampedTimeoutMs),
@@ -994,14 +1001,15 @@ window.cef.SendMessage()JS"
     return requestId;
 }
 
-std::string ArizonaCefDialogs::Query(std::string_view code, QueryKind kind, int timeoutMs, std::string fallback) {
-    const int clampedTimeoutMs = ClampQueryTimeout(timeoutMs);
-    PruneExpiredQueries(GetTickCount64());
-    if (!HasPendingQuery(kind)) {
-        BeginQuery(code, kind, clampedTimeoutMs);
+void ArizonaCefDialogs::RequestQuery(std::string_view code, QueryKind kind, int timeoutMs) {
+    if (!IsDialogActive()) {
+        return;
     }
 
-    return fallback;
+    PruneExpiredQueries(GetTickCount64());
+    if (!HasPendingQuery(kind)) {
+        BeginQuery(code, kind, timeoutMs);
+    }
 }
 
 void ArizonaCefDialogs::CompleteQuery(std::uint32_t requestId, std::string value) {
@@ -1012,7 +1020,11 @@ void ArizonaCefDialogs::CompleteQuery(std::uint32_t requestId, std::string value
     }
 
     const QueryKind kind = it->second.kind;
+    const bool expired = GetTickCount64() >= it->second.deadlineAtMs;
     pendingQueries_.erase(it);
+    if (expired) {
+        return;
+    }
     if (kind == QueryKind::InputText) {
         cachedInputText_ = std::move(value);
     } else if (kind == QueryKind::ListItem) {

@@ -1750,7 +1750,6 @@ void ModApp::OnProcessAttach(HMODULE module) {
     tags_.SetSampRakHooks(&sampRakHooks_);
     tags_.SetArizonaCefDialogs(&arizonaCefDialogs_);
     tags_.OnProcessAttach();
-    sampApi_.attachModules([this](std::string_view text) { return tags_.ExpandText(text); });
     sampHooks_.SetOwnerModule(module_);
     sampHooks_.SetSampApi(&sampApi_);
     unwanted_.SetChatAsiCompatibilityHandler([this](bool enabled) {
@@ -1779,7 +1778,7 @@ void ModApp::OnProcessAttach(HMODULE module) {
         if (!context.IsExternal()) {
             return true;
         }
-        return tags_.ProcessExternalText(text, TagsModule::ExternalTextPath::LocalChat);
+        return tags_.ProcessHookText(text, TagsModule::ExternalTextPath::LocalChat, true);
     });
     sampHooks_.AddChatMessageFilter([this](
                                         SampHooks::ChatMessageSource source,
@@ -1802,38 +1801,28 @@ void ModApp::OnProcessAttach(HMODULE module) {
         return !unwanted_.ShouldBlock(context);
     });
     sampHooks_.AddOnSendCommandHandler([this](std::string& text, const SampCallContext& context) {
-        if (context.IsExternal()) {
-            return tags_.ProcessExternalText(text, TagsModule::ExternalTextPath::SendCommand);
+        if (SampHooks::IsOutgoingInputTransformActive(text, context.origin, true)) {
+            return true;
         }
-        text = tags_.ExpandOutgoingText(text, "command", text);
-        return true;
+        return tags_.ProcessHookText(text, TagsModule::ExternalTextPath::SendCommand, context.IsExternal());
     });
     sampHooks_.AddOnSendChatHandler([this](std::string& text, const SampCallContext& context) {
-        if (context.IsExternal()) {
-            return tags_.ProcessExternalText(text, TagsModule::ExternalTextPath::SendChat);
+        if (SampHooks::IsOutgoingInputTransformActive(text, context.origin, true)) {
+            return true;
         }
-        text = tags_.ExpandOutgoingText(text, "chat", text);
-        return true;
+        return tags_.ProcessHookText(text, TagsModule::ExternalTextPath::SendChat, context.IsExternal());
     });
     sampRakHooks_.AddOnSendCommandHandler([this](std::string& text, const SampCallContext& context) {
-        if (SampHooks::IsOutgoingInputTransformActive()) {
+        if (SampHooks::IsOutgoingInputTransformActive(text, context.origin)) {
             return true;
         }
-        if (context.IsExternal()) {
-            return tags_.ProcessExternalText(text, TagsModule::ExternalTextPath::SendCommand);
-        }
-        text = tags_.ExpandOutgoingText(text, "command", text);
-        return true;
+        return tags_.ProcessHookText(text, TagsModule::ExternalTextPath::SendCommand, context.IsExternal());
     });
     sampRakHooks_.AddOnSendChatHandler([this](std::string& text, const SampCallContext& context) {
-        if (SampHooks::IsOutgoingInputTransformActive()) {
+        if (SampHooks::IsOutgoingInputTransformActive(text, context.origin)) {
             return true;
         }
-        if (context.IsExternal()) {
-            return tags_.ProcessExternalText(text, TagsModule::ExternalTextPath::SendChat);
-        }
-        text = tags_.ExpandOutgoingText(text, "chat", text);
-        return true;
+        return tags_.ProcessHookText(text, TagsModule::ExternalTextPath::SendChat, context.IsExternal());
     });
     sampRakHooks_.AddServerMessageFilter([this](std::int32_t color, const std::string& text) {
         UnwantedMessageContext context;
@@ -1898,6 +1887,9 @@ void ModApp::OnProcessAttach(HMODULE module) {
     overlay_.SetRenderCallback([this](IDirect3DDevice9* device) { RenderUi(device); });
     overlay_.SetUpdateCallback([this]() { Tick(); });
     overlay_.SetFrameSurfaceCallback([this]() { return CurrentOverlayFrameSurface(); });
+    overlay_.SetWindowInputObserver([this](UINT message, WPARAM wparam, LPARAM lparam, bool foreground) {
+        tags_.ObserveWindowInput(message, wparam, lparam, foreground);
+    });
     overlay_.SetWindowMessageCallback([this](UINT message, WPARAM wparam, LPARAM lparam) {
         if (overlay_.ShouldSwallowMouseMessage(message, lparam)) {
             MarkHelperMouseButtonsForSuppression(message, wparam);

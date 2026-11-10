@@ -1,10 +1,9 @@
 #include "binder_tag_selector.h"
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cstdint>
 #include <limits>
 #include <optional>
 
@@ -31,37 +30,6 @@ std::string Trim(std::string_view value) {
         --end;
     }
     return std::string(value.substr(begin, end - begin));
-}
-
-std::wstring FoldUtf8(std::string_view value) {
-    if (value.empty()) {
-        return {};
-    }
-    const int wideLength = MultiByteToWideChar(
-        CP_UTF8,
-        MB_ERR_INVALID_CHARS,
-        value.data(),
-        static_cast<int>(value.size()),
-        nullptr,
-        0);
-    if (wideLength <= 0) {
-        std::wstring fallback;
-        fallback.reserve(value.size());
-        for (const unsigned char ch : value) {
-            fallback.push_back(static_cast<wchar_t>(std::tolower(ch)));
-        }
-        return fallback;
-    }
-    std::wstring wide(static_cast<std::size_t>(wideLength), L'\0');
-    MultiByteToWideChar(
-        CP_UTF8,
-        MB_ERR_INVALID_CHARS,
-        value.data(),
-        static_cast<int>(value.size()),
-        wide.data(),
-        wideLength);
-    CharLowerBuffW(wide.data(), static_cast<DWORD>(wide.size()));
-    return wide;
 }
 
 TokenizeResult Tokenize(std::string_view raw) {
@@ -167,14 +135,13 @@ bool ParseDisplayAlias(std::string_view value, int& number, std::string& display
 
 bool ParseStableId(std::string_view value, std::string& stableId) {
     constexpr std::string_view kPrefix = "@bind-";
-    if (!value.starts_with('@')) {
-        return false;
-    }
     if (!value.starts_with(kPrefix)) {
         return false;
     }
-    int number = 0;
-    if (!ParsePositiveInt(value.substr(kPrefix.size()), number)) {
+    const char* end = value.data() + value.size();
+    std::uint64_t number = 0;
+    const auto parsed = std::from_chars(value.data() + kPrefix.size(), end, number);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || number == 0) {
         return false;
     }
     stableId = std::string(value.substr(1));
@@ -260,22 +227,23 @@ std::optional<std::vector<std::string>> FindFolder(
     Error& error) {
     const std::vector<std::string> requested = SplitPath(query);
     const bool fullPathRequested = query.find('/') != std::string_view::npos;
-    std::vector<const std::vector<std::string>*> exactMatches;
+    std::vector<const std::vector<std::string>*> pathMatches;
+    std::vector<const std::vector<std::string>*> leafMatches;
     std::vector<const std::vector<std::string>*> partialMatches;
     for (const auto& path : category.folderPaths) {
         const std::string full = JoinFolderPath(path);
         const std::string_view leaf = path.empty() ? std::string_view{} : std::string_view(path.back());
-        const bool matchesExactly = PathEquals(path, requested)
-            || EqualNoCaseUtf8(full, query)
-            || (!fullPathRequested && EqualNoCaseUtf8(leaf, query));
-        if (matchesExactly) {
-            exactMatches.push_back(&path);
+        if (PathEquals(path, requested) || EqualNoCaseUtf8(full, query)) {
+            pathMatches.push_back(&path);
+        } else if (!fullPathRequested && EqualNoCaseUtf8(leaf, query)) {
+            leafMatches.push_back(&path);
         } else if (!exact
             && (ContainsNoCaseUtf8(full, query)
                 || (!fullPathRequested && ContainsNoCaseUtf8(leaf, query)))) {
             partialMatches.push_back(&path);
         }
     }
+    const auto& exactMatches = pathMatches.empty() ? leafMatches : pathMatches;
     if (exactMatches.size() == 1) {
         return *exactMatches.front();
     }
@@ -293,7 +261,7 @@ std::optional<std::vector<std::string>> FindFolder(
 } // namespace
 
 bool EqualNoCaseUtf8(std::string_view left, std::string_view right) {
-    return FoldUtf8(left) == FoldUtf8(right);
+    return left == right || FoldUtf8(left) == FoldUtf8(right);
 }
 
 bool ContainsNoCaseUtf8(std::string_view value, std::string_view fragment) {
@@ -398,7 +366,7 @@ ResolveResult Resolve(Action action, std::string_view rawParam, const Context& c
         }
 
         std::string aliasName;
-        if (ParseDisplayAlias(first.value, number, aliasName)) {
+        if ((!first.quoted || tokens.size() == 1) && ParseDisplayAlias(first.value, number, aliasName)) {
             if (tokens.size() != 1) {
                 result.error = Error::InvalidSyntax;
                 return result;
@@ -503,7 +471,9 @@ ResolveResult Resolve(Action action, std::string_view rawParam, const Context& c
         }
     }
 
-    std::vector<int> candidates;
+    const std::wstring foldedTarget = FoldUtf8(targetName);
+    std::vector<int> exactMatches;
+    std::vector<int> partialMatches;
     for (const BindEntry& bind : catalog.binds) {
         if (bind.categoryId != category->id) {
             continue;
@@ -516,31 +486,23 @@ ResolveResult Resolve(Action action, std::string_view rawParam, const Context& c
                 continue;
             }
         }
-        candidates.push_back(bind.index);
+        if (isRandom) {
+            result.indices.push_back(bind.index);
+            continue;
+        }
+        const std::wstring foldedName = FoldUtf8(bind.displayName);
+        if (foldedName == foldedTarget) {
+            exactMatches.push_back(bind.index);
+        } else if (!targetExact && foldedName.find(foldedTarget) != std::wstring::npos) {
+            partialMatches.push_back(bind.index);
+        }
     }
 
     if (isRandom) {
-        result.indices = std::move(candidates);
         if (result.indices.empty()) {
             result.error = Error::BindNotFound;
         }
         return result;
-    }
-
-    std::vector<int> exactMatches;
-    std::vector<int> partialMatches;
-    for (const int index : candidates) {
-        const auto it = std::find_if(catalog.binds.begin(), catalog.binds.end(), [&](const BindEntry& bind) {
-            return bind.index == index;
-        });
-        if (it == catalog.binds.end()) {
-            continue;
-        }
-        if (EqualNoCaseUtf8(it->displayName, targetName)) {
-            exactMatches.push_back(index);
-        } else if (!targetExact && ContainsNoCaseUtf8(it->displayName, targetName)) {
-            partialMatches.push_back(index);
-        }
     }
     if (exactMatches.size() == 1) {
         result.indices = std::move(exactMatches);

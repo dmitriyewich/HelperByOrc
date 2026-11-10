@@ -2,6 +2,7 @@
 
 #include "debug_log.h"
 #include "minhook_utils.h"
+#include "text_encoding.h"
 #include "ui_fonts.h"
 #include "ui_frame_timing.h"
 #include "ui_settings.h"
@@ -790,6 +791,10 @@ void ImGuiOverlay::SetWindowMessageCallback(WindowMessageCallback callback) {
     windowMessageCallback_ = std::move(callback);
 }
 
+void ImGuiOverlay::SetWindowInputObserver(WindowInputObserver observer) {
+    windowInputObserver_ = std::move(observer);
+}
+
 void ImGuiOverlay::SetAuxiliaryUiVisibleCallback(VisibilityCallback callback) {
     auxiliaryUiVisibleCallback_ = std::move(callback);
 }
@@ -1314,6 +1319,13 @@ void ImGuiOverlay::InitializeImGuiIfNeeded(IDirect3DDevice9* device) {
         ImGui::DestroyContext();
         return;
     }
+
+    ImGui::GetPlatformIO().Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
+        const auto owner = static_cast<HWND>(ImGui::GetMainViewport()->PlatformHandleRaw);
+        if (text && !textencoding::WriteClipboardText(text, owner)) {
+            debuglog::WriteError("[ui] Clipboard write failed");
+        }
+    };
 
     if (!ImGui_ImplDX9_Init(device)) {
         ImGui_ImplWin32_Shutdown();
@@ -2246,6 +2258,14 @@ LRESULT CALLBACK ImGuiOverlay::OverlayWndProc(HWND hwnd, UINT message, WPARAM wp
             return DefWindowProc(hwnd, message, wparam, lparam);
         }
         const bool appFg = self_->IsGameWindowForeground();
+        const bool focusMessage = message == WM_ACTIVATE || message == WM_ACTIVATEAPP
+            || message == WM_SETFOCUS || message == WM_KILLFOCUS;
+        const bool keyMessage = message == WM_KEYDOWN || message == WM_KEYUP
+            || message == WM_SYSKEYDOWN || message == WM_SYSKEYUP;
+        const bool mouseButtonMessage = message >= WM_LBUTTONDOWN && message <= WM_XBUTTONDBLCLK;
+        if (self_->windowInputObserver_ && (focusMessage || (appFg && (keyMessage || mouseButtonMessage)))) {
+            self_->windowInputObserver_(message, wparam, lparam, appFg);
+        }
         if (appFg && self_->HandleMenuToggleHotkeyCaptureMessage(message, wparam)) {
             return TRUE;
         }

@@ -28,31 +28,22 @@ bool IsDialogInputStyle(SampApi* sampApi, int style) {
     return style == SampApi::DIALOG_STYLE_INPUT || style == SampApi::DIALOG_STYLE_PASSWORD;
 }
 
-std::optional<DialogListItems> ReadArizonaDialogListItems(
-    ArizonaCefDialogs* arizonaCefDialogs,
-    bool startDomQuery,
-    int timeoutMs,
-    bool& pendingDomQuery) {
-    pendingDomQuery = false;
-    if (!arizonaCefDialogs) {
-        return std::nullopt;
-    }
-
-    const std::string domItemsJson =
-        startDomQuery ? arizonaCefDialogs->QueryListItems(timeoutMs) : arizonaCefDialogs->CachedListItemsJson();
+std::optional<DialogListItems> ReadArizonaDialogListItems(const ArizonaCefDialogs& arizonaCefDialogs) {
+    const std::string domItemsJson = arizonaCefDialogs.CachedListItemsJson();
     std::optional<DialogListItems> domItems = ParseDialogListItemsJson(domItemsJson);
     if (domItems.has_value() && !domItems->items.empty()) {
         return domItems;
     }
 
-    pendingDomQuery = startDomQuery && arizonaCefDialogs->HasPendingListItemsQuery();
-
-    const std::string rpcText = arizonaCefDialogs->LastDialogText();
-    if (!rpcText.empty()) {
-        DialogListItems rpcItems =
-            CollectDialogListItems(rpcText, GetDialogItemHeaderLinesToSkipForStyle(arizonaCefDialogs->LastDialogStyle()));
-        if (!rpcItems.items.empty()) {
-            return rpcItems;
+    const int style = arizonaCefDialogs.LastDialogStyle();
+    if (style == SampApi::DIALOG_STYLE_LIST || style == SampApi::DIALOG_STYLE_TABLIST
+        || style == SampApi::DIALOG_STYLE_TABLIST_HEADERS) {
+        const std::string rpcText = arizonaCefDialogs.LastDialogText();
+        if (!rpcText.empty()) {
+            DialogListItems rpcItems = CollectDialogListItems(rpcText, GetDialogItemHeaderLinesToSkipForStyle(style));
+            if (!rpcItems.items.empty()) {
+                return rpcItems;
+            }
         }
     }
 
@@ -100,8 +91,8 @@ TagsModule::DialogInputSetResult TagsModule::Impl::SetActiveDialogInputTextAuto(
         const CursorRange* cursor = nullptr;
         if (cursorIntents->arizonaDialog.valid) {
             cursor = &cursorIntents->arizonaDialog;
-        } else if (cursorIntents->sampDialog.valid) {
-            cursor = &cursorIntents->sampDialog;
+        } else if (cursorIntents->autoArizonaDialog.valid) {
+            cursor = &cursorIntents->autoArizonaDialog;
         }
 
         if (cursor && !arizonaCefDialogs_->SetInputCursor(cursor->start, cursor->finish)) {
@@ -483,7 +474,8 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinDialogCloseFunctionTa
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinDialogSetTextFunctionTag(
     std::string_view param,
-    const EvaluationContext& context) const {
+    const EvaluationContext& context,
+    int depth) const {
     if (!context.allowSideEffects) {
         return std::string();
     }
@@ -504,7 +496,10 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinDialogSetTextFunction
         return std::string();
     }
 
-    const ExpandedText expanded = ExpandTextWithCursorIntents(Unquote(std::string(param)), context);
+    const ExpandedText expanded = ExpandTextWithCursorIntents(Unquote(std::string(param)), context, depth + 1);
+    if (CurrentDispatchCannotContinue(context.runningBindRuntimeId)) {
+        return std::string();
+    }
     const bool textOk = sampApi->sampSetDialogEditboxText(expanded.text, false);
     if (!textOk) {
         if (binderModule_) {
@@ -923,7 +918,8 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinSaveDialogFunctionTag
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinArzDialogSetInputTextFunctionTag(
     std::string_view param,
-    const EvaluationContext& context) const {
+    const EvaluationContext& context,
+    int depth) const {
     if (!context.allowSideEffects) {
         return std::string();
     }
@@ -932,7 +928,10 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinArzDialogSetInputText
         return std::string();
     }
 
-    const ExpandedText expanded = ExpandTextWithCursorIntents(Unquote(std::string(param)), context);
+    const ExpandedText expanded = ExpandTextWithCursorIntents(Unquote(std::string(param)), context, depth + 1);
+    if (CurrentDispatchCannotContinue(context.runningBindRuntimeId)) {
+        return std::string();
+    }
     const bool textOk = arizonaCefDialogs_->SetInputText(expanded.text);
     if (!textOk) {
         NotifyDialogError(UiSettings::Instance().Text(UiText::ToastArzDialogSetInputFailed), 2800.0);
@@ -956,20 +955,25 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinArzDialogGetInputText
         return arizonaCefDialogs_->CachedInputText();
     }
 
-    if (context.runningBindRuntimeId != 0
-        && ConsumeReadyArzDialogQuery(context.runningBindRuntimeId, PendingArzDialogQueryKind::InputText)) {
+    const std::uint64_t dialogGeneration = arizonaCefDialogs_->LastDialogGeneration();
+    if (const auto readyGeneration = FindReadyArzDialogQuery(context.runningBindRuntimeId, PendingArzDialogQueryKind::InputText)) {
+        if (*readyGeneration != dialogGeneration) {
+            MarkCurrentDispatchSkipped(context.runningBindRuntimeId);
+            return std::string();
+        }
         return arizonaCefDialogs_->CachedInputText();
     }
 
     const std::string rawTimeout = Unquote(Trim(param));
     const std::optional<int> timeoutMs = rawTimeout.empty() ? std::nullopt : ParseInteger(rawTimeout);
     const int timeout = std::clamp(timeoutMs.value_or(kArzDialogQueryDefaultTimeoutMs), 1, kArzDialogQueryMaxTimeoutMs);
-    const std::string value = arizonaCefDialogs_->QueryInputText(timeout);
+    arizonaCefDialogs_->RequestInputText(timeout);
     if (context.runningBindRuntimeId != 0 && arizonaCefDialogs_->HasPendingInputTextQuery()) {
         QueuePendingArzDialogQueryWait(
             context.runningBindRuntimeId,
             PendingArzDialogQueryKind::InputText,
-            GetTickCount64() + static_cast<std::uint64_t>(timeout));
+            GetTickCount64() + static_cast<std::uint64_t>(timeout),
+            dialogGeneration);
         MarkCurrentDispatchBlocked(context.runningBindRuntimeId);
         if (binderModule_) {
             binderModule_->PauseRuntime(context.runningBindRuntimeId);
@@ -977,7 +981,7 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinArzDialogGetInputText
         return std::string();
     }
 
-    return value;
+    return arizonaCefDialogs_->CachedInputText();
 }
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinArzDialogCloseWithButtonFunctionTag(
@@ -1048,6 +1052,10 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinArzDialogItemFunction
     if (!context.allowSideEffects) {
         return std::string();
     }
+    if (const auto baseline = FindArzDialogTransitionBaseline(context.runningBindRuntimeId);
+        baseline && baseline->listItemSubmittedInDispatch) {
+        return std::string();
+    }
     if (!arizonaCefDialogs_ || !arizonaCefDialogs_->IsDialogActive()) {
         NotifyDialogError(UiSettings::Instance().Text(UiText::ToastArzDialogItemNoActive), 2800.0);
         return std::string();
@@ -1059,19 +1067,21 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinArzDialogItemFunction
         return std::string();
     }
 
-    const bool readyListItems = context.runningBindRuntimeId != 0
-        && ConsumeReadyArzDialogQuery(context.runningBindRuntimeId, PendingArzDialogQueryKind::ListItems);
-    bool pendingDomQuery = false;
-    const std::optional<DialogListItems> items = ReadArizonaDialogListItems(
-        arizonaCefDialogs_,
-        !readyListItems,
-        kArzDialogQueryDefaultTimeoutMs,
-        pendingDomQuery);
-    if (context.runningBindRuntimeId != 0 && !readyListItems && pendingDomQuery) {
+    const std::uint64_t dialogGeneration = arizonaCefDialogs_->LastDialogGeneration();
+    const auto readyGeneration = FindReadyArzDialogQuery(context.runningBindRuntimeId, PendingArzDialogQueryKind::ListItems);
+    if (readyGeneration && *readyGeneration != dialogGeneration) {
+        MarkCurrentDispatchSkipped(context.runningBindRuntimeId);
+        return std::string();
+    }
+    if (!readyGeneration) {
+        arizonaCefDialogs_->RequestListItems(kArzDialogQueryDefaultTimeoutMs);
+    }
+    if (context.runningBindRuntimeId != 0 && !readyGeneration && arizonaCefDialogs_->HasPendingListItemsQuery()) {
         QueuePendingArzDialogQueryWait(
             context.runningBindRuntimeId,
             PendingArzDialogQueryKind::ListItems,
-            GetTickCount64() + static_cast<std::uint64_t>(kArzDialogQueryDefaultTimeoutMs));
+            GetTickCount64() + static_cast<std::uint64_t>(kArzDialogQueryDefaultTimeoutMs),
+            dialogGeneration);
         MarkCurrentDispatchBlocked(context.runningBindRuntimeId);
         if (binderModule_) {
             binderModule_->PauseRuntime(context.runningBindRuntimeId);
@@ -1079,6 +1089,7 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinArzDialogItemFunction
         return std::string();
     }
 
+    const std::optional<DialogListItems> items = ReadArizonaDialogListItems(*arizonaCefDialogs_);
     if (!items.has_value() || items->items.empty()) {
         NotifyDialogError(UiSettings::Instance().Text(UiText::ToastArzDialogItemReadFailed), 2800.0);
         return std::string();
@@ -1101,19 +1112,26 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinArzDialogItemFunction
         return std::string();
     }
 
+    if (arizonaCefDialogs_->LastDialogGeneration() != dialogGeneration) {
+        return std::string();
+    }
+
     if (!arizonaCefDialogs_->SetListItem(targetIndex)) {
         debuglog::WriteError("TagsModule::ARZdialogitem DOM select failed index=%d", targetIndex);
     }
 
     const int dialogId = arizonaCefDialogs_->LastDialogId();
-    const std::uint64_t dialogGeneration = arizonaCefDialogs_->LastDialogGeneration();
+    if (arizonaCefDialogs_->LastDialogGeneration() != dialogGeneration) {
+        return std::string();
+    }
     if (dialogId < 0 || !arizonaCefDialogs_->SendRespond(dialogId, 1, targetIndex, std::string_view{})) {
         NotifyDialogError(UiSettings::Instance().Text(UiText::ToastArzDialogItemFailed), 2800.0);
     } else if (context.runningBindRuntimeId != 0) {
         const_cast<Impl*>(this)->RememberArzDialogTransitionBaseline(
             context.runningBindRuntimeId,
             dialogId,
-            dialogGeneration);
+            dialogGeneration,
+            true);
     }
 
     return std::string();
@@ -1129,20 +1147,25 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinArzDialogGetListItemF
         return arizonaCefDialogs_->CachedListItem();
     }
 
-    if (context.runningBindRuntimeId != 0
-        && ConsumeReadyArzDialogQuery(context.runningBindRuntimeId, PendingArzDialogQueryKind::ListItem)) {
+    const std::uint64_t dialogGeneration = arizonaCefDialogs_->LastDialogGeneration();
+    if (const auto readyGeneration = FindReadyArzDialogQuery(context.runningBindRuntimeId, PendingArzDialogQueryKind::ListItem)) {
+        if (*readyGeneration != dialogGeneration) {
+            MarkCurrentDispatchSkipped(context.runningBindRuntimeId);
+            return std::string();
+        }
         return arizonaCefDialogs_->CachedListItem();
     }
 
     const std::string rawTimeout = Unquote(Trim(param));
     const std::optional<int> timeoutMs = rawTimeout.empty() ? std::nullopt : ParseInteger(rawTimeout);
     const int timeout = std::clamp(timeoutMs.value_or(kArzDialogQueryDefaultTimeoutMs), 1, kArzDialogQueryMaxTimeoutMs);
-    const std::string value = arizonaCefDialogs_->QueryListItem(timeout);
+    arizonaCefDialogs_->RequestListItem(timeout);
     if (context.runningBindRuntimeId != 0 && arizonaCefDialogs_->HasPendingListItemQuery()) {
         QueuePendingArzDialogQueryWait(
             context.runningBindRuntimeId,
             PendingArzDialogQueryKind::ListItem,
-            GetTickCount64() + static_cast<std::uint64_t>(timeout));
+            GetTickCount64() + static_cast<std::uint64_t>(timeout),
+            dialogGeneration);
         MarkCurrentDispatchBlocked(context.runningBindRuntimeId);
         if (binderModule_) {
             binderModule_->PauseRuntime(context.runningBindRuntimeId);
@@ -1150,7 +1173,7 @@ std::optional<std::string> TagsModule::Impl::ResolveBuiltinArzDialogGetListItemF
         return std::string();
     }
 
-    return value;
+    return arizonaCefDialogs_->CachedListItem();
 }
 
 std::optional<std::string> TagsModule::Impl::ResolveBuiltinArzDialogSendRespondFunctionTag(

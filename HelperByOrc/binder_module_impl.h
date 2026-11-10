@@ -151,6 +151,7 @@ inline bool StartsWith(std::string_view value, std::string_view prefix) {
 inline bool IsQuickMenuMouseButtonMessage(UINT message) {
     switch (message) {
     case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
     case WM_LBUTTONUP:
     case WM_RBUTTONDOWN:
     case WM_RBUTTONUP:
@@ -748,6 +749,29 @@ struct FolderNode {
     bool open = true;
 };
 
+// The deepest serialized item object has JSON depth 2 * folderDepth + 5.
+constexpr std::size_t kMaxBinderFolderDepth = (jsonutil::kMaxJsonNestingDepth - 6) / 2;
+
+inline std::size_t FolderDepth(const FolderNode* folder) {
+    std::size_t depth = 0;
+    for (const FolderNode* current = folder; current; current = current->parent) {
+        ++depth;
+    }
+    return depth;
+}
+
+inline bool FolderTreeFits(const FolderNode& folder, std::size_t parentDepth) {
+    return parentDepth < kMaxBinderFolderDepth
+        && std::all_of(folder.children.begin(), folder.children.end(), [&](const auto& child) {
+            return !child || FolderTreeFits(*child, parentDepth + 1);
+        });
+}
+
+inline bool CanReparentFolder(const FolderNode& folder, const FolderNode* parent) {
+    const std::size_t depth = FolderDepth(parent);
+    return depth <= FolderDepth(folder.parent) || FolderTreeFits(folder, depth);
+}
+
 struct BinderCategory {
     std::string id;
     std::string name;
@@ -792,6 +816,7 @@ struct IncomingChatEchoGuard {
 
 struct RunningBind {
     std::uint64_t hotkeyRuntimeId = 0;
+    std::uint64_t sequence = 0;
     std::string categoryId;
     std::string categoryName;
     std::map<std::string, std::string> inputValues;
@@ -893,7 +918,7 @@ struct InputDialogField {
 };
 
 struct InputDialogState {
-    int hotkeyIndex = -1;
+    std::uint64_t hotkeyRuntimeId = 0;
     int startDelayMs = 0;
     std::vector<InputDialogField> fields;
     std::string activationSource;
@@ -1559,7 +1584,8 @@ inline std::vector<UINT> DeserializeUintArray(const JsonArray* array) {
     }
     values.reserve(array->size());
     for (const JsonValue& item : *array) {
-        if (const double* number = item.TryNumber()) {
+        if (const double* number = item.TryNumber();
+            number && *number >= 1 && *number <= 0xFF && *number == std::trunc(*number)) {
             values.push_back(static_cast<UINT>(*number));
         }
     }
@@ -1715,7 +1741,7 @@ enum class ExplorerDirectoryDropStatus {
 struct FolderMoveUndo {
     int nodeId = 0;
     int oldListParentId = -1; // -1 = root `folders` list, >0 = id of parent folder
-    int oldIndex = 0;
+    int oldOrderIndex = 0;
 };
 
 inline FolderDropZone ResolveFolderDropZone(const ImRect& rect) {
@@ -1832,38 +1858,6 @@ inline bool FindFolderListPos(
     return false;
 }
 
-inline FolderNode* FindListOwnerRecurse(FolderNode* node, const std::vector<std::unique_ptr<FolderNode>>* list) {
-    if (!node) {
-        return nullptr;
-    }
-    if (list == &node->children) {
-        return node;
-    }
-    for (auto& c : node->children) {
-        if (c) {
-            if (FolderNode* f = FindListOwnerRecurse(c.get(), list)) {
-                return f;
-            }
-        }
-    }
-    return nullptr;
-}
-
-inline FolderNode* FindListOwner(
-    const std::vector<std::unique_ptr<FolderNode>>& roots, const std::vector<std::unique_ptr<FolderNode>>* list) {
-    if (list == &roots) {
-        return nullptr;
-    }
-    for (const auto& u : roots) {
-        if (u) {
-            if (FolderNode* f = FindListOwnerRecurse(u.get(), list)) {
-                return f;
-            }
-        }
-    }
-    return nullptr;
-}
-
 inline bool IsUnderOrEqual(const FolderNode* ancestor, const FolderNode* node) {
     for (const FolderNode* c = node; c; c = c->parent) {
         if (c == ancestor) {
@@ -1934,44 +1928,9 @@ inline std::string DecorateDialogLocalChatText(std::string_view text, SampApi* s
 }
 
 inline bool SetClipboardUtf8Text(std::string_view utf8Text) {
-    const int sourceLength = static_cast<int>(utf8Text.size());
-    const int wideLength =
-        sourceLength == 0 ? 0 : MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), sourceLength, nullptr, 0);
-    if (sourceLength != 0 && wideLength <= 0) {
-        return false;
-    }
-
-    HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>((wideLength + 1) * sizeof(wchar_t)));
-    if (!handle) {
-        return false;
-    }
-
-    auto* wideText = static_cast<wchar_t*>(GlobalLock(handle));
-    if (!wideText) {
-        GlobalFree(handle);
-        return false;
-    }
-
-    if (wideLength > 0) {
-        MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), sourceLength, wideText, wideLength);
-    }
-    wideText[wideLength] = L'\0';
-    GlobalUnlock(handle);
-
-    if (!OpenClipboard(nullptr)) {
-        GlobalFree(handle);
-        return false;
-    }
-
-    EmptyClipboard();
-    if (!SetClipboardData(CF_UNICODETEXT, handle)) {
-        CloseClipboard();
-        GlobalFree(handle);
-        return false;
-    }
-
-    CloseClipboard();
-    return true;
+    const HWND owner = ImGui::GetCurrentContext()
+        ? static_cast<HWND>(ImGui::GetMainViewport()->PlatformHandleRaw) : nullptr;
+    return textencoding::WriteClipboardText(utf8Text, owner);
 }
 
 
@@ -1994,6 +1953,13 @@ struct BinderModule::Impl {
     std::vector<BinderCategory> categories{};
     std::string activeCategoryId{};
     std::vector<HotkeyEntry> hotkeys{};
+    struct OrderIdHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view value) const noexcept {
+            return std::hash<std::string_view>{}(value);
+        }
+    };
+    std::unordered_map<std::string, int, OrderIdHash, std::equal_to<>> hotkeyIndexByOrderId{};
     FolderNode* currentFolder = nullptr;
     FolderNode* selectedFolder = nullptr;
     ExplorerSelection explorerSelection{};
@@ -2001,6 +1967,7 @@ struct BinderModule::Impl {
     int nextFolderId = 1;
     std::uint64_t nextCategoryId = 1;
     std::uint64_t nextHotkeyRuntimeId = 1;
+    std::uint64_t nextRunningBindSequence = 1;
     std::uint64_t nextHotkeyOrderId = 1;
     bool configLoaded = false;
     bool incomingMessageRouterBound = false;
@@ -2067,12 +2034,11 @@ struct BinderModule::Impl {
 
     struct QuickMenuHitItem {
         ImRect rect{};
-        int hotkeyIndex = -1;
+        ImGuiWindow* window = nullptr;
+        std::uint64_t runtimeId = 0;
     };
 
     struct QuickMenuVisibilitySnapshot {
-        std::vector<std::string> indexedOrderIds{};
-        std::unordered_map<std::string, int> hotkeyIndexByOrderId{};
         std::vector<const FolderNode*> indexedFolders{};
         std::vector<const FolderNode*> liveFolders{};
         std::unordered_map<const FolderNode*, std::size_t> folderIndexByPointer{};
@@ -2084,7 +2050,7 @@ struct BinderModule::Impl {
 
     hotkeys::KeyTracker keyTracker{};
     std::vector<UINT> pressedKeys{};
-    std::array<bool, 256> asyncKeysDown{};
+    bool waitForBindHotkeysRelease = false;
     hotkeys::Capture capture{};
     hotkeys::CapturePopupState capturePopupState{};
     CaptureTarget captureTarget = CaptureTarget::None;
@@ -2111,8 +2077,8 @@ struct BinderModule::Impl {
     bool quickMenuMouseEventPending = false;
     bool quickMenuMouseEventInside = false;
     bool quickMenuCloseAfterMouseFrame = false;
-    bool quickMenuMouseClientPosValid = false;
-    ImVec2 quickMenuMouseClientPos{ 0.0f, 0.0f };
+    std::uint64_t quickMenuPressedRuntimeId = 0;
+    std::uint64_t quickMenuReleasedRuntimeId = 0;
     std::vector<QuickMenuHitItem> quickMenuHitItems{};
     mutable QuickMenuVisibilitySnapshot quickMenuVisibilitySnapshot{};
     ImVec2 quickMenuViewportSize{ 0.0f, 0.0f };
@@ -2173,7 +2139,6 @@ struct BinderModule::Impl {
     bool MigrateDeprecatedHelperCondition(std::vector<bool>& conditions);
     void ApplyDeprecatedHelperBindMigration(HotkeyEntry& hotkey, bool helperOnly);
     void LogDeprecatedHelperConditionMigration() const;
-    void EnsureHotkeyOrderIds();
     std::vector<ExplorerItem>& ItemsForFolder(FolderNode* folder);
     const std::vector<ExplorerItem>& ItemsForFolder(const FolderNode* folder) const;
     std::vector<std::string> CurrentFolderPath() const;
@@ -2197,12 +2162,9 @@ struct BinderModule::Impl {
         const ExplorerItem& removedItem,
         const std::vector<ExplorerItem>& beforeItems);
     void OpenFolder(FolderNode* folder, bool pushHistory = true);
-    void OpenFolderPath(const std::vector<std::string>& path, bool pushHistory = true);
     void NavigateUp();
     void NavigateBack();
     void NormalizeExplorerOrders();
-    void NormalizeExplorerOrderForDirectory(FolderNode* folder);
-    void NormalizeExplorerOrderForDirectory(BinderCategory& category, FolderNode* folder);
     void RemoveBindFromExplorerOrders(const std::string& orderId);
     void RemoveFolderFromParentOrder(FolderNode* folder);
     bool InsertExplorerItem(FolderNode* folder, ExplorerItem item, int index);
@@ -2254,7 +2216,6 @@ struct BinderModule::Impl {
     std::vector<ExplorerItem> DeserializeExplorerItems(const JsonArray* array) const;
     JsonValue SerializeHotkey(const HotkeyEntry& hotkey) const;
     HotkeyEntry DeserializeHotkey(const JsonObject& object);
-    void LogExplorerOrderValidation(std::string_view source);
     void Notify(NotificationGroup group, NotificationSeverity severity, std::string_view text, double durationMs = 0.0);
     void ShowUserPopup(std::string_view text, double durationMs = 2200.0);
     void CaptureQuickMenuConditionSnapshot();
@@ -2305,6 +2266,7 @@ struct BinderModule::Impl {
     void UpdateQuickMenuState();
     void CenterQuickMenuCursorOnGameWindow();
     void ResetQuickMenuVisualState();
+    void TrackQuickMenuMouseButton(UINT message, const ImVec2& clientPos);
     void ProcessHotkeys();
     void ProcessRunningBinds();
     int FindHotkeyIndexByRuntimeId(std::uint64_t runtimeId) const;
@@ -2439,7 +2401,7 @@ struct BinderModule::Impl {
     void StartEditing(int index, bool isNew);
     std::vector<HotkeyMessage> ParseEditorMultiMessages(const std::vector<HotkeyMessage>& reference) const;
     void SyncEditorMessagesToMulti();
-    void ApplyEditorMultiToDraft(bool applyBulkToAll);
+    void ApplyEditorMultiToDraft();
     HotkeyEntry BuildEditorComparableDraft() const;
     bool EditorHasUnsavedChanges() const;
     std::pair<int, int> EditorNeighborIndices() const;
@@ -2465,9 +2427,7 @@ struct BinderModule::Impl {
     void DrawEditorInline();
     void DrawEditorScenarioTab();
     void DrawEditorMultiInputPopup();
-    bool IsValidFolderDropTarget(int moveId, const FolderListPos& dest, bool* noop = nullptr);
-    bool RelocateFolderNode(int moveId, FolderListPos dest, bool recordUndo);
-    void ClearFolderMoveUndo() { folderMoveUndo_.reset(); }
+    bool IsValidFolderDropTarget(const FolderListPos& from, const FolderListPos& dest, bool* noop = nullptr);
     void ApplyFolderMoveUndo();
 
     void DrawFolderPopups();
@@ -2476,23 +2436,23 @@ struct BinderModule::Impl {
     void DrawExplorerPane();
     void DrawTwoPaneBinder();
     void DrawTwoPaneFolderPane();
-    void DrawTwoPaneRootRow(int& rowIndex, const std::string& filter);
-    bool TwoPaneFolderMatchesFilter(const FolderNode& folder, std::string_view filter) const;
-    void DrawTwoPaneFolderNode(FolderNode& folder, int depth, int& rowIndex, const std::string& filter);
+    void DrawTwoPaneRootRow(int& rowIndex, std::wstring_view filter);
+    bool TwoPaneFolderMatchesFilter(const FolderNode& folder, std::wstring_view filter) const;
+    void DrawTwoPaneFolderNode(FolderNode& folder, int depth, int& rowIndex, std::wstring_view filter);
     void DrawTwoPaneFolderInlineEditRow(FolderNode* parent, int depth, int& rowIndex);
     void DrawTwoPaneBindPane();
     void DrawTwoPaneBindDirectory();
-    bool TwoPaneBindMatchesFilter(const HotkeyEntry& hotkey, std::string_view filter) const;
+    bool TwoPaneBindMatchesFilter(const HotkeyEntry& hotkey, std::wstring_view filter) const;
     int FolderOrderIndex(FolderNode* folder) const;
     void SetTwoPaneActivePane(TwoPaneActivePane pane);
     void DrawTwoPaneKeyboardShortcuts(bool focused);
     void DrawTwoPaneFolderKeyboardShortcuts();
     void DrawTwoPaneBindKeyboardShortcuts();
-    void MoveTwoPaneFolderSelection(int delta, const std::string& filter);
-    void MoveTwoPaneBindSelection(int delta, const std::string& filter);
-    std::vector<FolderNode*> CollectTwoPaneVisibleFolders(const std::string& filter);
-    void CollectTwoPaneVisibleFolderNodes(FolderNode& folder, const std::string& filter, std::vector<FolderNode*>& out);
-    std::vector<int> CollectTwoPaneVisibleBindIndices(const std::string& filter);
+    void MoveTwoPaneFolderSelection(int delta, std::wstring_view filter);
+    void MoveTwoPaneBindSelection(int delta, std::wstring_view filter);
+    std::vector<FolderNode*> CollectTwoPaneVisibleFolders(std::wstring_view filter);
+    void CollectTwoPaneVisibleFolderNodes(FolderNode& folder, std::wstring_view filter, std::vector<FolderNode*>& out);
+    std::vector<int> CollectTwoPaneVisibleBindIndices(std::wstring_view filter);
     void DrawBindDeletePopup();
     void DrawExplorerToolbar();
     void DrawExplorerSearchResults();

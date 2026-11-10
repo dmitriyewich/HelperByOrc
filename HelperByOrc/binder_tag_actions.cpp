@@ -349,6 +349,9 @@ std::string BinderModule::Impl::DescribeBindTagError(std::string_view actionName
     if (error == "bind_not_paused") {
         return ui.Format(UiText::ToastBindTagNotPaused, token.c_str());
     }
+    if (error == "bind_waiting") {
+        return ui.Format(UiText::ToastBindTagWaiting, token.c_str());
+    }
     if (error == "bind_already_paused") {
         return ui.Format(UiText::ToastBindTagAlreadyPaused, token.c_str());
     }
@@ -532,7 +535,7 @@ BinderModule::TagActionResult BinderModule::Impl::ExecuteBindTagActionNow(
                 result.error = "bind_conditions_blocked";
                 return result;
             }
-            if (!target.inputs.empty() && inputDialog.has_value() && inputDialog->hotkeyIndex != index) {
+            if (!target.inputs.empty() && inputDialog && inputDialog->hotkeyRuntimeId != target.runtimeId) {
                 result.error = "bind_input_busy";
                 return result;
             }
@@ -586,15 +589,18 @@ BinderModule::TagActionResult BinderModule::Impl::ExecuteBindTagActionNow(
     }
     case BindTagAction::Unpause: {
         int changed = 0;
+        bool waiting = false;
         for (const int index : targetIndices) {
             if (ResumeHotkey(index)) {
                 ++changed;
+            } else if (tagsModule && tagsModule->HasPendingBindWait(HotkeyRuntimeIdAt(hotkeys, index))) {
+                waiting = true;
             }
         }
         result.success = changed > 0;
         result.affected = changed;
         if (!result.success) {
-            result.error = "bind_not_paused";
+            result.error = waiting ? "bind_waiting" : "bind_not_paused";
         }
         return result;
     }

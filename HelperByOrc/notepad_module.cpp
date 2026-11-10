@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -148,6 +149,7 @@ struct RenderedNoteCache {
     const TagsModule* tagsModule = nullptr;
     std::string source{};
     std::string rendered{};
+    std::uint64_t refreshAt = 0;
     bool valid = false;
 };
 
@@ -156,6 +158,7 @@ struct RenderedEditCache {
     const TagsModule* tagsModule = nullptr;
     std::string source{};
     std::string rendered{};
+    std::uint64_t refreshAt = 0;
     bool valid = false;
 };
 
@@ -2850,13 +2853,17 @@ struct NotepadModule::Impl {
         return result;
     }
 
+    static constexpr std::uint64_t kTagPreviewRefreshMs = 250;
+
     const std::string& RenderedText(const NoteEntry& note) {
         if (!applyTags || !tagsModule) {
             ++lastRenderStats.previewCacheHits;
             lastRenderStats.renderedBytes = note.text.size();
             return note.text;
         }
+        const std::uint64_t now = GetTickCount64();
         if (renderedNoteCache.valid
+            && now < renderedNoteCache.refreshAt
             && renderedNoteCache.noteId == note.id
             && renderedNoteCache.updatedAt == note.updatedAt
             && renderedNoteCache.applyTags == applyTags
@@ -2874,12 +2881,11 @@ struct NotepadModule::Impl {
         renderedNoteCache.tagsModule = tagsModule;
         renderedNoteCache.source = note.text;
         renderedNoteCache.rendered = tagsModule->ExpandText(note.text, TagsModule::EvaluationContext{
-                                                                         nullptr,
-                                                                         "notepad",
-                                                                         {},
-                                                                         {},
-                                                                         true,
-                                                                     });
+            .activationSource = "notepad",
+            .allowSideEffects = false,
+        });
+        renderedNoteCache.refreshAt = note.text.find_first_of("{[") != std::string::npos
+            ? now + kTagPreviewRefreshMs : std::numeric_limits<std::uint64_t>::max();
         renderedNoteCache.valid = true;
         lastRenderStats.tagsMs += NotepadPerfNowMs() - beginMs;
         lastRenderStats.renderedBytes = renderedNoteCache.rendered.size();
@@ -2893,7 +2899,9 @@ struct NotepadModule::Impl {
             lastRenderStats.renderedBytes = editBuffer.size();
             return editBuffer;
         }
+        const std::uint64_t now = GetTickCount64();
         if (renderedEditCache.valid
+            && now < renderedEditCache.refreshAt
             && renderedEditCache.applyTags == applyTags
             && renderedEditCache.tagsModule == tagsModule
             && renderedEditCache.source == editBuffer) {
@@ -2907,12 +2915,11 @@ struct NotepadModule::Impl {
         renderedEditCache.tagsModule = tagsModule;
         renderedEditCache.source = editBuffer;
         renderedEditCache.rendered = tagsModule->ExpandText(editBuffer, TagsModule::EvaluationContext{
-                                                                       nullptr,
-                                                                       "notepad",
-                                                                       {},
-                                                                       {},
-                                                                       true,
-                                                                   });
+            .activationSource = "notepad",
+            .allowSideEffects = false,
+        });
+        renderedEditCache.refreshAt = editBuffer.find_first_of("{[") != std::string::npos
+            ? now + kTagPreviewRefreshMs : std::numeric_limits<std::uint64_t>::max();
         renderedEditCache.valid = true;
         lastRenderStats.tagsMs += NotepadPerfNowMs() - beginMs;
         lastRenderStats.renderedBytes = renderedEditCache.rendered.size();

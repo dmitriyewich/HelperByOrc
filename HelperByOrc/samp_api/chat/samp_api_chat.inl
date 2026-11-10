@@ -433,7 +433,7 @@ bool SampApi::send_chat_internal(std::string_view text, bool alreadyDecoded) {
         return false;
     }
 
-    std::string gameText = PrepareOutgoingText(text, alreadyDecoded, false);
+    std::string gameText = PrepareOutgoingText(text, alreadyDecoded);
     const std::string gamePreview = previewText(gameText);
     if (gameText.empty()) {
         debuglog::WriteError("SampApi::send_chat failed: prepared text is empty");
@@ -579,7 +579,7 @@ bool SampApi::memoryAddMessageSamp(std::string_view text, std::uint32_t color, b
     }
 
     const std::string sourceText = text.empty() ? std::string("nil") : std::string(text);
-    std::string gameText = PrepareOutgoingText(sourceText, alreadyDecoded, true);
+    std::string gameText = PrepareOutgoingText(sourceText, alreadyDecoded);
     if (gameText.empty()) {
         gameText = "nil";
     }
@@ -1160,8 +1160,7 @@ bool SampApi::TryProcessChatInputViaChatAsi(std::string_view utf8Text) {
 }
 
 bool SampApi::Set_ChatInputText(std::string_view text, bool openInput, bool alreadyDecoded) {
-    std::string utf8Text = alreadyDecoded ? textencoding::GameToUtf8(text) : std::string(text);
-    utf8Text = ApplyTextTransform(utf8Text);
+    const std::string utf8Text = alreadyDecoded ? textencoding::GameToUtf8(text) : std::string(text);
     std::string gameText = textencoding::Utf8ToGame(utf8Text);
 
     if (openInput && !pCInput_Open_Close(true)) {

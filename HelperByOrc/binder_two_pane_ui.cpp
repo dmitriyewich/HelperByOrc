@@ -29,7 +29,7 @@ void BinderModule::Impl::SetTwoPaneActivePane(const TwoPaneActivePane pane) {
 
 void BinderModule::Impl::CollectTwoPaneVisibleFolderNodes(
     FolderNode& folder,
-    const std::string& filter,
+    std::wstring_view filter,
     std::vector<FolderNode*>& out) {
     if (!TwoPaneFolderMatchesFilter(folder, filter)) {
         return;
@@ -49,7 +49,7 @@ void BinderModule::Impl::CollectTwoPaneVisibleFolderNodes(
     }
 }
 
-std::vector<FolderNode*> BinderModule::Impl::CollectTwoPaneVisibleFolders(const std::string& filter) {
+std::vector<FolderNode*> BinderModule::Impl::CollectTwoPaneVisibleFolders(std::wstring_view filter) {
     std::vector<FolderNode*> folders;
     folders.push_back(nullptr);
     for (auto& folder : ActiveFolders()) {
@@ -60,7 +60,7 @@ std::vector<FolderNode*> BinderModule::Impl::CollectTwoPaneVisibleFolders(const 
     return folders;
 }
 
-std::vector<int> BinderModule::Impl::CollectTwoPaneVisibleBindIndices(const std::string& filter) {
+std::vector<int> BinderModule::Impl::CollectTwoPaneVisibleBindIndices(std::wstring_view filter) {
     std::vector<int> indices;
     const std::vector<ExplorerItem>& items = ItemsForFolder(currentFolder);
     const std::vector<std::string> folderPath = CurrentFolderPath();
@@ -87,7 +87,7 @@ std::vector<int> BinderModule::Impl::CollectTwoPaneVisibleBindIndices(const std:
     return indices;
 }
 
-void BinderModule::Impl::MoveTwoPaneFolderSelection(const int delta, const std::string& filter) {
+void BinderModule::Impl::MoveTwoPaneFolderSelection(const int delta, std::wstring_view filter) {
     if (delta == 0) {
         return;
     }
@@ -106,7 +106,7 @@ void BinderModule::Impl::MoveTwoPaneFolderSelection(const int delta, const std::
     OpenFolder(folders[static_cast<std::size_t>(index)], false);
 }
 
-void BinderModule::Impl::MoveTwoPaneBindSelection(const int delta, const std::string& filter) {
+void BinderModule::Impl::MoveTwoPaneBindSelection(const int delta, std::wstring_view filter) {
     if (delta == 0) {
         return;
     }
@@ -146,11 +146,9 @@ void BinderModule::Impl::DrawTwoPaneFolderKeyboardShortcuts() {
         return;
     }
 
-    const std::string filter = ToLower(Trim(twoPaneFolderSearch));
-    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, false)) {
-        MoveTwoPaneFolderSelection(-1, filter);
-    } else if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, false)) {
-        MoveTwoPaneFolderSelection(1, filter);
+    const bool up = ImGui::IsKeyPressed(ImGuiKey_UpArrow, false);
+    if (up || ImGui::IsKeyPressed(ImGuiKey_DownArrow, false)) {
+        MoveTwoPaneFolderSelection(up ? -1 : 1, binder_tags::FoldUtf8(Trim(twoPaneFolderSearch)));
     } else if (ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
         if (currentFolder && !currentFolder->open) {
             SetFolderOpenState(currentFolder, true);
@@ -180,13 +178,11 @@ void BinderModule::Impl::DrawTwoPaneBindKeyboardShortcuts() {
         return;
     }
 
-    const std::string filter = ToLower(Trim(twoPaneBindSearch));
-    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, false)) {
-        MoveTwoPaneBindSelection(-1, filter);
-    } else if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, false)) {
-        MoveTwoPaneBindSelection(1, filter);
+    const bool up = ImGui::IsKeyPressed(ImGuiKey_UpArrow, false);
+    if (up || ImGui::IsKeyPressed(ImGuiKey_DownArrow, false)) {
+        MoveTwoPaneBindSelection(up ? -1 : 1, binder_tags::FoldUtf8(Trim(twoPaneBindSearch)));
     } else if (ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
-        const std::vector<int> indices = CollectTwoPaneVisibleBindIndices(filter);
+        const std::vector<int> indices = CollectTwoPaneVisibleBindIndices(binder_tags::FoldUtf8(Trim(twoPaneBindSearch)));
         const int bindIndex = explorerSelection.kind == ExplorerSelectionKind::Bind
             ? FindHotkeyIndexByOrderId(explorerSelection.bindOrderId)
             : selectedBindIndex;
@@ -196,7 +192,7 @@ void BinderModule::Impl::DrawTwoPaneBindKeyboardShortcuts() {
     } else if (ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
         NavigateUp();
     } else if (ImGui::IsKeyPressed(ImGuiKey_Delete, false)) {
-        const std::vector<int> indices = CollectTwoPaneVisibleBindIndices(filter);
+        const std::vector<int> indices = CollectTwoPaneVisibleBindIndices(binder_tags::FoldUtf8(Trim(twoPaneBindSearch)));
         const int bindIndex = explorerSelection.kind == ExplorerSelectionKind::Bind
             ? FindHotkeyIndexByOrderId(explorerSelection.bindOrderId)
             : selectedBindIndex;
@@ -220,13 +216,13 @@ void BinderModule::Impl::DrawTwoPaneKeyboardShortcuts(const bool focused) {
     DrawTwoPaneBindKeyboardShortcuts();
 }
 
-bool BinderModule::Impl::TwoPaneFolderMatchesFilter(const FolderNode& folder, std::string_view filter) const {
+bool BinderModule::Impl::TwoPaneFolderMatchesFilter(const FolderNode& folder, std::wstring_view filter) const {
     if (filter.empty()) {
         return true;
     }
 
-    const std::string hay = ToLower(folder.name + " " + JoinPath(BuildFolderPath(&folder)));
-    if (hay.find(filter) != std::string::npos) {
+    const std::wstring hay = binder_tags::FoldUtf8(folder.name + " " + JoinPath(BuildFolderPath(&folder)));
+    if (hay.find(filter) != std::wstring::npos) {
         return true;
     }
     for (const auto& child : folder.children) {
@@ -237,16 +233,16 @@ bool BinderModule::Impl::TwoPaneFolderMatchesFilter(const FolderNode& folder, st
     return false;
 }
 
-bool BinderModule::Impl::TwoPaneBindMatchesFilter(const HotkeyEntry& hotkey, std::string_view filter) const {
+bool BinderModule::Impl::TwoPaneBindMatchesFilter(const HotkeyEntry& hotkey, std::wstring_view filter) const {
     if (filter.empty()) {
         return true;
     }
 
-    const std::string hay = ToLower(
+    const std::wstring hay = binder_tags::FoldUtf8(
         BuildBindDisplayLabel(hotkey) + " "
         + hotkey.command + " "
         + std::to_string(hotkey.number));
-    return hay.find(filter) != std::string::npos;
+    return hay.find(filter) != std::wstring::npos;
 }
 
 void BinderModule::Impl::DrawTwoPaneFolderInlineEditRow(FolderNode* parent, const int depth, int& rowIndex) {
@@ -326,7 +322,7 @@ void BinderModule::Impl::DrawTwoPaneFolderInlineEditRow(FolderNode* parent, cons
     ++rowIndex;
 }
 
-void BinderModule::Impl::DrawTwoPaneRootRow(int& rowIndex, const std::string& filter) {
+void BinderModule::Impl::DrawTwoPaneRootRow(int& rowIndex, std::wstring_view filter) {
     UiSettings& ui = UiSettings::Instance();
     const float rowHeight = std::max(ImGui::GetFrameHeight() + ScaleUi(2.0f), ScaleUi(28.0f));
     const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x);
@@ -419,7 +415,7 @@ void BinderModule::Impl::DrawTwoPaneRootRow(int& rowIndex, const std::string& fi
     }
 }
 
-void BinderModule::Impl::DrawTwoPaneFolderNode(FolderNode& folder, const int depth, int& rowIndex, const std::string& filter) {
+void BinderModule::Impl::DrawTwoPaneFolderNode(FolderNode& folder, const int depth, int& rowIndex, std::wstring_view filter) {
     if (!TwoPaneFolderMatchesFilter(folder, filter)) {
         return;
     }
@@ -702,7 +698,7 @@ void BinderModule::Impl::DrawTwoPaneFolderPane() {
         ui.Text(UiText::BinderSearchFolders),
         twoPaneFolderSearch);
 
-    const std::string filter = ToLower(Trim(twoPaneFolderSearch));
+    const std::wstring filter = binder_tags::FoldUtf8(Trim(twoPaneFolderSearch));
     int rowIndex = 0;
     DrawTwoPaneRootRow(rowIndex, filter);
     for (auto& folder : ActiveFolders()) {
@@ -718,7 +714,9 @@ void BinderModule::Impl::DrawTwoPaneFolderPane() {
 
 void BinderModule::Impl::DrawTwoPaneBindDirectory() {
     const std::vector<ExplorerItem> items = ItemsForFolder(currentFolder);
-    const std::string filter = ToLower(Trim(twoPaneBindSearch));
+    const std::wstring filter = binder_tags::FoldUtf8(Trim(twoPaneBindSearch));
+    const std::vector<std::string> folderPath = CurrentFolderPath();
+    const std::string& categoryId = ActiveCategory().id;
 
     UiSettings& ui = UiSettings::Instance();
     ImDrawList* drawList = ImGui::GetWindowDrawList();
@@ -779,7 +777,7 @@ void BinderModule::Impl::DrawTwoPaneBindDirectory() {
             continue;
         }
         HotkeyEntry& hotkey = hotkeys[static_cast<std::size_t>(hotkeyIndex)];
-        if (hotkey.categoryId != ActiveCategory().id || hotkey.folderPath != CurrentFolderPath()) {
+        if (hotkey.categoryId != categoryId || hotkey.folderPath != folderPath) {
             continue;
         }
         if (!TwoPaneBindMatchesFilter(hotkey, filter)) {

@@ -33,6 +33,22 @@ bool EditableInputsEqual(const std::vector<HotkeyInput>& left, const std::vector
            });
 }
 
+bool EditorExecutionMatches(const HotkeyEntry& draft, const HotkeyEntry& current) {
+    return EditableMessagesEqual(draft.messages, current.messages)
+        && EditableInputsEqual(draft.inputs, current.inputs)
+        && draft.textTrigger.text == current.textTrigger.text
+        && draft.textTrigger.enabled == current.textTrigger.enabled
+        && draft.textTrigger.pattern == current.textTrigger.pattern
+        && draft.textConfirmation.enabled == current.textConfirmation.enabled
+        && draft.textConfirmation.key == current.textConfirmation.key
+        && draft.textConfirmation.cancelKey == current.textConfirmation.cancelKey
+        && draft.textConfirmation.waitForResolution == current.textConfirmation.waitForResolution
+        && draft.commandConfirmation.enabled == current.commandConfirmation.enabled
+        && draft.commandConfirmation.waitForResolution == current.commandConfirmation.waitForResolution
+        && draft.command == current.command
+        && draft.commandEnabled == current.commandEnabled;
+}
+
 std::string_view TrimEditorView(std::string_view value) {
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
         value.remove_prefix(1);
@@ -59,6 +75,7 @@ bool EditorDraftMatchesBaseline(const HotkeyEntry& draft, const HotkeyEntry& bas
         && draft.hotkeyMode == baseline.hotkeyMode
         && EditableMessagesEqual(draft.messages, baseline.messages)
         && EditableInputsEqual(draft.inputs, baseline.inputs)
+        && draft.conditions == baseline.conditions
         && trigger == baseline.textTrigger.text
         && hasTrigger == baseline.textTrigger.enabled
         && (hasTrigger ? draft.textTrigger.pattern : false) == baseline.textTrigger.pattern
@@ -77,6 +94,19 @@ bool EditorDraftMatchesBaseline(const HotkeyEntry& draft, const HotkeyEntry& bas
         && draft.categoryId == baseline.categoryId
         && draft.folderPath == baseline.folderPath
         && draft.orderId == baseline.orderId;
+}
+
+std::string NextEditorInputKey(const std::vector<HotkeyInput>& inputs) {
+    std::set<std::string> usedKeys;
+    for (const HotkeyInput& input : inputs) {
+        usedKeys.insert(NormalizeInputKey(input.key));
+    }
+    for (std::size_t number = inputs.size() + 1;; ++number) {
+        std::string key = "FIELD_" + std::to_string(number);
+        if (!usedKeys.contains(key)) {
+            return key;
+        }
+    }
 }
 
 void ClearEditorVariableInsertTarget(binder_editor::State& editor) {
@@ -186,7 +216,6 @@ void BinderModule::Impl::StartEditing(int index, bool isNew) {
         editor.bulkIntervalMs = std::max(editor.draft.messages.front().intervalMs, 0);
     }
 
-    SyncEditorMessagesToMulti();
     editor.activeTab = binder_editor::State::Tab::Scenario;
     editor.tabSelectionPending = true;
     editor.baseline = editor.draft;
@@ -239,14 +268,8 @@ void BinderModule::Impl::SyncEditorMessagesToMulti() {
     }
 }
 
-void BinderModule::Impl::ApplyEditorMultiToDraft(bool applyBulkToAll) {
-    editor.draft.messages = ParseEditorMultiMessages(editor.draft.messages);
-    if (applyBulkToAll) {
-        for (HotkeyMessage& message : editor.draft.messages) {
-            message.intervalMs = std::max(editor.bulkIntervalMs, 0);
-            message.method = editor.bulkMethod;
-        }
-    }
+void BinderModule::Impl::ApplyEditorMultiToDraft() {
+    editor.draft.messages = ParseEditorMultiMessages(editor.multiReference);
     ClearEditorVariableInsertTarget(editor);
     editor.scenarioMessageFocusIndex = -1;
     editor.scenarioMessageFocusCaretByte = -1;
@@ -433,12 +456,6 @@ bool BinderModule::Impl::ValidateEditor(std::vector<std::string>& errors) {
 void BinderModule::Impl::SaveEditor() {
     const bool replacingExisting =
         !editor.isNew && editor.hotkeyIndex >= 0 && editor.hotkeyIndex < static_cast<int>(hotkeys.size());
-    const std::string previousOrderId = replacingExisting
-        ? hotkeys[static_cast<std::size_t>(editor.hotkeyIndex)].orderId
-        : std::string{};
-    const std::vector<std::string> previousFolderPath = replacingExisting
-        ? hotkeys[static_cast<std::size_t>(editor.hotkeyIndex)].folderPath
-        : std::vector<std::string>{};
     HotkeyEntry saved = BuildEditorComparableDraft();
     saved.label = Trim(saved.label);
     saved.keys = ::hotkeys::NormalizeCombo(saved.keys, saved.hotkeyMode);
@@ -460,48 +477,72 @@ void BinderModule::Impl::SaveEditor() {
     saved.pendingTriggerCaptures = {};
     saved.lastActivatedAtMs = 0.0;
     saved.debounceUntilMs = 0.0;
-    if (saved.categoryId.empty() || !FindCategoryById(saved.categoryId)) {
-        saved.categoryId = ActiveCategory().id;
+    BinderCategory* category = FindCategoryById(saved.categoryId);
+    if (!category) {
+        category = &ActiveCategory();
+        saved.categoryId = category->id;
     }
+    FolderNode* folder = saved.folderPath.empty() ? nullptr : FindFolderByPath(category->folders, saved.folderPath);
+    if (!folder) {
+        saved.folderPath.clear();
+    }
+
+    const int savedIndex = replacingExisting ? editor.hotkeyIndex : static_cast<int>(hotkeys.size());
     if (replacingExisting) {
-        saved.runtimeId = hotkeys[static_cast<std::size_t>(editor.hotkeyIndex)].runtimeId;
-        saved.orderId = previousOrderId;
+        saved.orderId = hotkeys[static_cast<std::size_t>(savedIndex)].orderId;
     }
     if (saved.orderId.empty()) {
         saved.orderId = AllocateHotkeyOrderId();
     }
+    if (replacingExisting) {
+        const std::size_t index = static_cast<std::size_t>(savedIndex);
+        HotkeyEntry& existing = hotkeys[index];
+        saved.runtimeId = existing.runtimeId;
+        if (saved.enabled == editor.baseline.enabled) {
+            saved.enabled = existing.enabled;
+        }
+        if (saved.quickMenu == editor.baseline.quickMenu) {
+            saved.quickMenu = existing.quickMenu;
+        }
+        saved.lastActivatedAtMs = existing.lastActivatedAtMs;
+        saved.debounceUntilMs = existing.debounceUntilMs;
+        if (saved.keys == existing.keys && saved.hotkeyMode == existing.hotkeyMode
+            && saved.repeatMode == existing.repeatMode) {
+            saved.comboActive = existing.comboActive;
+            saved.lastRepeatPressed = std::move(existing.lastRepeatPressed);
+        }
 
-    if (editor.isNew || editor.hotkeyIndex < 0 || editor.hotkeyIndex >= static_cast<int>(hotkeys.size())) {
-        hotkeys.push_back(std::move(saved));
-        selectedBindIndex = static_cast<int>(hotkeys.size() - 1);
+        if (EditorExecutionMatches(saved, existing)) {
+            saved.textTrigger = std::move(existing.textTrigger);
+            saved.awaitingInput = existing.awaitingInput;
+            saved.waitingTextConfirmation = existing.waitingTextConfirmation;
+            saved.textConfirmationDeadlineMs = existing.textConfirmationDeadlineMs;
+            saved.pendingConfirmationKey = existing.pendingConfirmationKey;
+            saved.pendingConfirmationCancelKey = existing.pendingConfirmationCancelKey;
+            saved.pendingTriggerText = std::move(existing.pendingTriggerText);
+            saved.pendingTriggerSource = std::move(existing.pendingTriggerSource);
+            saved.pendingTriggerCaptures = std::move(existing.pendingTriggerCaptures);
+        } else if (StopHotkey(savedIndex)) {
+            debuglog::WriteInfo("[binder] stopped active bind after editing runtime_id=%llu",
+                static_cast<unsigned long long>(saved.runtimeId));
+        }
+
+        if (existing.categoryId != saved.categoryId || existing.folderPath != saved.folderPath) {
+            RemoveBindFromExplorerOrders(existing.orderId);
+        }
+        hotkeys[index] = std::move(saved);
     } else {
-        hotkeys[editor.hotkeyIndex] = std::move(saved);
-        selectedBindIndex = editor.hotkeyIndex;
-    }
-
-    if (selectedBindIndex >= 0 && selectedBindIndex < static_cast<int>(hotkeys.size())) {
-        HotkeyEntry& selected = hotkeys[static_cast<std::size_t>(selectedBindIndex)];
-        BinderCategory* category = FindCategoryById(selected.categoryId);
-        if (!category) {
-            selected.categoryId = ActiveCategory().id;
-            category = &ActiveCategory();
-        }
-        if (category->id != ActiveCategory().id) {
-            SelectCategory(category->id);
-        }
-        FolderNode* folder = selected.folderPath.empty() ? nullptr : FindFolderByPath(category->folders, selected.folderPath);
-        if (!selected.folderPath.empty() && !folder) {
-            selected.folderPath.clear();
-        }
-        if (!replacingExisting || previousFolderPath != selected.folderPath) {
-            RemoveBindFromExplorerOrders(selected.orderId);
-        }
-        AppendExplorerItemIfMissing(folder, ExplorerItem{ ExplorerItemKind::Bind, selected.orderId });
-        currentFolder = folder;
-        SelectExplorerBind(selectedBindIndex, true);
+        hotkeys.push_back(std::move(saved));
     }
 
     RefreshNumbers();
+    if (category->id != ActiveCategory().id) {
+        SelectCategory(category->id);
+    }
+    AppendExplorerItemIfMissing(folder, ExplorerItem{
+        ExplorerItemKind::Bind, hotkeys[static_cast<std::size_t>(savedIndex)].orderId });
+    currentFolder = folder;
+    SelectExplorerBind(savedIndex, true);
     SaveConfig();
     editor = {};
 }
@@ -897,40 +938,12 @@ void BinderModule::Impl::DrawInputEditor() {
         }
         return ui.Format(UiText::FieldLabelFormat, index + 1);
     };
-    struct InputKeyIssue {
-        bool empty = false;
-        bool invalid = false;
-        bool duplicate = false;
-        std::string normalized;
-    };
-
-    auto buildInputKeyIssues = [&]() {
-        std::vector<InputKeyIssue> issues(editor.draft.inputs.size());
-        std::map<std::string, int> usage;
-        for (std::size_t i = 0; i < editor.draft.inputs.size(); ++i) {
-            const std::string raw = Trim(editor.draft.inputs[i].key);
-            const std::string normalized = NormalizeInputKey(raw);
-            issues[i].empty = raw.empty();
-            issues[i].invalid = !raw.empty() && normalized != raw;
-            issues[i].normalized = normalized;
-            if (!normalized.empty()) {
-                ++usage[normalized];
-            }
-        }
-        for (std::size_t i = 0; i < issues.size(); ++i) {
-            if (!issues[i].normalized.empty() && usage[issues[i].normalized] > 1) {
-                issues[i].duplicate = true;
-            }
-        }
-        return issues;
-    };
-
     const float parameterToolbarWidth = ImGui::GetContentRegionAvail().x;
     const bool addField = ImGui::Button(ui.Text(UiText::AddField));
     const float addFieldButtonWidth = ImGui::GetItemRectSize().x;
     if (addField) {
         HotkeyInput input;
-        input.key = "FIELD_" + std::to_string(editor.draft.inputs.size() + 1);
+        input.key = NextEditorInputKey(editor.draft.inputs);
         input.label = ui.Format(UiText::FieldLabelFormat, static_cast<int>(editor.draft.inputs.size() + 1));
         editor.draft.inputs.push_back(std::move(input));
         editor.inputButtonsBulkDrafts.push_back({});
@@ -943,8 +956,6 @@ void BinderModule::Impl::DrawInputEditor() {
     }
 
     clampSelectedInput();
-    std::vector<InputKeyIssue> inputIssues = buildInputKeyIssues();
-
     const int currentIndexBeforeActions = editor.selectedInputIndex;
     const std::string currentTitle = inputDisplayName(
         editor.draft.inputs[static_cast<std::size_t>(currentIndexBeforeActions)],
@@ -1009,6 +1020,7 @@ void BinderModule::Impl::DrawInputEditor() {
         selectInput(currentIndex + 1);
     } else if (duplicateInput) {
         HotkeyInput duplicate = editor.draft.inputs[static_cast<std::size_t>(currentIndex)];
+        duplicate.key = NextEditorInputKey(editor.draft.inputs);
         editor.draft.inputs.insert(editor.draft.inputs.begin() + currentIndex + 1, std::move(duplicate));
         editor.inputButtonsBulkDrafts.insert(
             editor.inputButtonsBulkDrafts.begin() + currentIndex + 1,
@@ -1028,10 +1040,8 @@ void BinderModule::Impl::DrawInputEditor() {
     }
 
     clampSelectedInput();
-    inputIssues = buildInputKeyIssues();
     currentIndex = editor.selectedInputIndex;
     HotkeyInput& input = editor.draft.inputs[static_cast<std::size_t>(currentIndex)];
-    const InputKeyIssue currentIssue = inputIssues[static_cast<std::size_t>(currentIndex)];
 
     const bool wideForm = ImGui::GetContentRegionAvail().x >= ScaleUi(680.0f);
     const auto drawFormField = [&](const char* id, UiText labelId, const auto& drawValue) {
@@ -1091,6 +1101,11 @@ void BinderModule::Impl::DrawInputEditor() {
     }
 
     const std::string normalizedKey = NormalizeInputKey(input.key);
+    const bool keyInvalid = normalizedKey.empty() || normalizedKey != TrimEditorView(input.key);
+    const bool keyDuplicate = !normalizedKey.empty()
+        && std::count_if(editor.draft.inputs.begin(), editor.draft.inputs.end(), [&](const HotkeyInput& candidate) {
+            return NormalizeInputKey(candidate.key) == normalizedKey;
+        }) > 1;
     if (!normalizedKey.empty()) {
         const std::string placeholder = "{{" + normalizedKey + "}}";
         if (ImGui::Button((placeholder + "##binder_input_placeholder").c_str())) {
@@ -1112,7 +1127,7 @@ void BinderModule::Impl::DrawInputEditor() {
         editor.expandedInputHintIndex = currentIndex;
     }
 
-    const bool keyHasIssue = currentIssue.empty || currentIssue.invalid || currentIssue.duplicate;
+    const bool keyHasIssue = keyInvalid || keyDuplicate;
     const std::string generatedKey = "FIELD_" + std::to_string(currentIndex + 1);
     const bool hasAdvancedValue = !Trim(input.cascadeParentKey).empty() || normalizedKey != generatedKey;
     if (keyHasIssue) {
@@ -1140,9 +1155,9 @@ void BinderModule::Impl::DrawInputEditor() {
         ImGui::TextDisabled("%s", ui.Text(UiText::ParameterAdvancedHint));
         ImGui::TreePop();
     }
-    if (currentIssue.empty || currentIssue.invalid) {
+    if (keyInvalid) {
         ImGui::TextDisabled("%s", ui.Text(UiText::ValidationInputKeyRequired));
-    } else if (currentIssue.duplicate) {
+    } else if (keyDuplicate) {
         ImGui::TextDisabled("%s", ui.Text(UiText::ValidationInputKeyUnique));
     }
 
@@ -1912,6 +1927,7 @@ void BinderModule::Impl::DrawEditorMultiInputPopup() {
     const std::string title = std::string(ui.Text(UiText::EditorMultiInputTitle)) + "##binder_editor_multi_input_popup";
     if (editor.multiInputPopupPending) {
         SyncEditorMessagesToMulti();
+        editor.multiReference = editor.draft.messages;
         ImGui::OpenPopup(title.c_str());
         editor.multiInputPopupPending = false;
     }
@@ -1920,7 +1936,8 @@ void BinderModule::Impl::DrawEditorMultiInputPopup() {
         return;
     }
 
-    bool bulkChanged = false;
+    bool bulkMethodChanged = false;
+    bool bulkIntervalChanged = false;
     if (ImGui::BeginTable("##binder_editor_bulk_meta_popup", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings)) {
         ImGui::TableSetupColumn("method", ImGuiTableColumnFlags_WidthStretch, 0.70f);
         ImGui::TableSetupColumn("interval", ImGuiTableColumnFlags_WidthStretch, 0.30f);
@@ -1934,7 +1951,7 @@ void BinderModule::Impl::DrawEditorMultiInputPopup() {
                 const bool selected = method == editor.bulkMethod;
                 if (ImGui::Selectable(SendMethodLabel(method), selected)) {
                     editor.bulkMethod = method;
-                    bulkChanged = true;
+                    bulkMethodChanged = true;
                 }
                 if (selected) {
                     ImGui::SetItemDefaultFocus();
@@ -1947,11 +1964,11 @@ void BinderModule::Impl::DrawEditorMultiInputPopup() {
         ImGui::TextDisabled("%s", ui.Text(UiText::EditorColumnPauseMs));
         ImGui::SetNextItemWidth(-FLT_MIN);
         if (ImGui::InputInt("##binder_editor_bulk_interval_popup", &editor.bulkIntervalMs, 0, 0)) {
-            bulkChanged = true;
+            bulkIntervalChanged = true;
         }
         if (editor.bulkIntervalMs < 0) {
             editor.bulkIntervalMs = 0;
-            bulkChanged = true;
+            bulkIntervalChanged = true;
         }
 
         ImGui::EndTable();
@@ -1964,8 +1981,20 @@ void BinderModule::Impl::DrawEditorMultiInputPopup() {
         ImVec2(-FLT_MIN, std::max(ScaleUi(180.0f), ImGui::GetContentRegionAvail().y - footerReserve)),
         0,
         2048);
-    if (bulkChanged || textChanged) {
-        ApplyEditorMultiToDraft(bulkChanged);
+    if (textChanged) {
+        ApplyEditorMultiToDraft();
+    }
+    if (bulkIntervalChanged || bulkMethodChanged) {
+        for (auto* messages : { &editor.draft.messages, &editor.multiReference }) {
+            for (HotkeyMessage& message : *messages) {
+                if (bulkIntervalChanged) {
+                    message.intervalMs = editor.bulkIntervalMs;
+                }
+                if (bulkMethodChanged) {
+                    message.method = editor.bulkMethod;
+                }
+            }
+        }
     }
     TextDisabledWrapped(ui.Text(UiText::EditorMultiInputHint));
     ImGui::Spacing();
@@ -1976,6 +2005,7 @@ void BinderModule::Impl::DrawEditorMultiInputPopup() {
         ImGui::SetCursorPosX(cursorX + availX - doneWidth);
     }
     if (ImGui::Button(ui.Text(UiText::Done), ImVec2(doneWidth, 0.0f))) {
+        editor.multiReference.clear();
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();

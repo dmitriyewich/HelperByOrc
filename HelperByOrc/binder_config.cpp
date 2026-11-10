@@ -1,5 +1,75 @@
 #include "binder_module_impl.h"
 
+#include <charconv>
+
+namespace {
+
+template <typename Item, typename AllocateId>
+std::size_t RepairPersistentIds(
+    std::vector<Item>& items,
+    std::string Item::* idMember,
+    std::string_view prefix,
+    std::uint64_t& nextId,
+    AllocateId allocateId) {
+    std::unordered_map<std::string_view, bool> ids;
+    ids.reserve(items.size());
+    for (const Item& item : items) {
+        const std::string_view id = item.*idMember;
+        if (id.empty() || !ids.emplace(id, false).second || !StartsWith(id, prefix)) {
+            continue;
+        }
+
+        std::uint64_t number = 0;
+        const char* end = id.data() + id.size();
+        const auto parsed = std::from_chars(id.data() + prefix.size(), end, number);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && number < std::numeric_limits<std::uint64_t>::max()) {
+            nextId = std::max(nextId, number + 1);
+        }
+    }
+
+    std::size_t repaired = 0;
+    for (Item& item : items) {
+        std::string& id = item.*idMember;
+        const auto it = ids.find(id);
+        if (it != ids.end() && !it->second) {
+            it->second = true;
+            continue;
+        }
+
+        do {
+            id = allocateId();
+        } while (ids.contains(id));
+        ids.emplace(id, true);
+        ++repaired;
+    }
+    return repaired;
+}
+
+bool RestoreBinderFolderPath(
+    const std::vector<std::unique_ptr<FolderNode>>& roots,
+    std::vector<std::string>& path) {
+    bool changed = false;
+    const auto* folders = &roots;
+    for (std::size_t index = 0; index < path.size(); ++index) {
+        const std::string name = SanitizeFolderName(path[index]);
+        const auto found = std::find_if(folders->begin(), folders->end(), [&](const auto& folder) {
+            return folder && folder->name == name;
+        });
+        if (found == folders->end()) {
+            path.resize(index);
+            return true;
+        }
+        if (path[index] != name) {
+            path[index] = name;
+            changed = true;
+        }
+        folders = &(*found)->children;
+    }
+    return changed;
+}
+
+} // namespace
+
 void BinderModule::Impl::SaveConfig() {
     configSavePending_ = true;
     configSaveRequestedAtMs_ = GetTickCount64();
@@ -19,6 +89,21 @@ void BinderModule::Impl::FlushPendingConfigSave(bool force) {
         return;
     }
 
+    const bool foldersFit = std::all_of(categories.begin(), categories.end(), [](const BinderCategory& category) {
+        return std::all_of(category.folders.begin(), category.folders.end(), [](const auto& folder) {
+            return !folder || FolderTreeFits(*folder, 0);
+        });
+    });
+    if (!foldersFit) {
+        configSavePending_ = false;
+        configSaveRequestedAtMs_ = 0;
+        pendingConfigMutationCount_ = 0;
+        debuglog::WriteError("[binder][config] save rejected: folder depth exceeds %zu", kMaxBinderFolderDepth);
+        Notify(NotificationGroup::BinderErrors, NotificationSeverity::Error,
+            UiSettings::Instance().Text(UiText::BinderFolderDepthSaveFailed), 4500.0);
+        return;
+    }
+
     LARGE_INTEGER frequency{};
     LARGE_INTEGER startedAt{};
     const bool perfTimerReady = QueryPerformanceFrequency(&frequency)
@@ -28,7 +113,6 @@ void BinderModule::Impl::FlushPendingConfigSave(bool force) {
     EnsureCategories();
     ActiveCategory().lastOpenFolderPath = CurrentFolderPath();
     NormalizeExplorerOrders();
-    LogExplorerOrderValidation("save");
     JsonObject root;
     root["quick_menu_hotkey"] = SerializeUintArray(quickMenuHotkey);
     root["quick_menu_activation_mode"] = QuickMenuActivationModeId(quickMenuActivationMode);
@@ -120,13 +204,12 @@ void BinderModule::Impl::LoadConfig() {
     activeCategoryId.clear();
     categoryTabSelectionTargetId.clear();
     hotkeys.clear();
+    hotkeyIndexByOrderId.clear();
     currentFolder = nullptr;
-    selectedFolder = nullptr;
-    explorerSelection = {};
-    explorerSelectionScrollPending = false;
+    ClearExplorerSelection();
+    folderMoveUndo_.reset();
     nextFolderId = 1;
     nextCategoryId = 1;
-    nextHotkeyRuntimeId = 1;
     nextHotkeyOrderId = 1;
     deprecatedHelperConditionMigrated_ = false;
     deprecatedHelperBindDisabledCount_ = 0;
@@ -213,17 +296,31 @@ void BinderModule::Impl::LoadConfig() {
         }
     }
 
+    const std::size_t repairedCategories = RepairPersistentIds(categories, &BinderCategory::id,
+        "category-", nextCategoryId, [this] { return AllocateCategoryId(); });
     EnsureCategories();
-    if (!FindCategoryById(activeCategoryId)) {
-        activeCategoryId = categories.front().id;
-    }
+    std::size_t repairedBindCategories = 0;
     for (HotkeyEntry& hotkey : hotkeys) {
         if (!FindCategoryById(hotkey.categoryId)) {
             hotkey.categoryId = categories.front().id;
+            ++repairedBindCategories;
         }
     }
-    const bool migratedLegacyRoot = NormalizeLegacyRootFolderName();
-    EnsureHotkeyOrderIds();
+    const bool migratedLegacyRoot = legacyFormat && NormalizeLegacyRootFolderName();
+    std::size_t repairedFolders = 0;
+    for (HotkeyEntry& hotkey : hotkeys) {
+        const BinderCategory& category = *FindCategoryById(hotkey.categoryId);
+        if (RestoreBinderFolderPath(category.folders, hotkey.folderPath)) {
+            ++repairedFolders;
+        }
+    }
+    for (BinderCategory& category : categories) {
+        if (RestoreBinderFolderPath(category.folders, category.lastOpenFolderPath)) {
+            ++repairedFolders;
+        }
+    }
+    const std::size_t repairedBinds = RepairPersistentIds(hotkeys, &HotkeyEntry::orderId,
+        "bind-", nextHotkeyOrderId, [this] { return AllocateHotkeyOrderId(); });
     NormalizeExplorerOrders();
     BinderCategory& active = ActiveCategory();
     currentFolder = active.lastOpenFolderPath.empty() ? nullptr : FindFolderByPath(active.folders, active.lastOpenFolderPath);
@@ -235,7 +332,16 @@ void BinderModule::Impl::LoadConfig() {
     RefreshNumbers();
 
     LogDeprecatedHelperConditionMigration();
-    if (legacyFormat || migratedLegacyRoot || deprecatedHelperConditionMigrated_) {
+    const bool repairedConfig = repairedCategories || repairedBinds || repairedFolders || repairedBindCategories;
+    if (repairedConfig) {
+        debuglog::WriteInfo(
+            "[binder][config] repaired categoryIds=%llu bindIds=%llu folderPaths=%llu bindCategories=%llu",
+            static_cast<unsigned long long>(repairedCategories),
+            static_cast<unsigned long long>(repairedBinds),
+            static_cast<unsigned long long>(repairedFolders),
+            static_cast<unsigned long long>(repairedBindCategories));
+    }
+    if (legacyFormat || migratedLegacyRoot || deprecatedHelperConditionMigrated_ || repairedConfig) {
         SaveConfig();
     }
 }
@@ -266,23 +372,6 @@ JsonValue BinderModule::Impl::SerializeCategory(const BinderCategory& category) 
 BinderCategory BinderModule::Impl::DeserializeCategory(const JsonObject& object) {
     BinderCategory category;
     category.id = jsonutil::JsonStringOr(&object, "id", "");
-    if (category.id.empty()) {
-        category.id = AllocateCategoryId();
-    } else if (category.id.rfind("category-", 0) == 0) {
-        const std::string suffix = category.id.substr(9);
-        if (!suffix.empty() && std::all_of(suffix.begin(), suffix.end(), [](const unsigned char ch) {
-                return std::isdigit(ch) != 0;
-            })) {
-            try {
-                const auto parsed = static_cast<std::uint64_t>(std::stoull(suffix));
-                if (parsed < std::numeric_limits<std::uint64_t>::max()) {
-                    nextCategoryId = std::max(nextCategoryId, parsed + 1);
-                }
-            } catch (...) {
-                // Keep loading configs with malformed user-edited category ids.
-            }
-        }
-    }
     category.name = SanitizeFolderName(
         jsonutil::JsonStringOr(&object, "name", UiSettings::Instance().Text(UiText::BinderDefaultRootFolder)));
     if (category.name.empty()) {
@@ -423,14 +512,17 @@ std::vector<ExplorerItem> BinderModule::Impl::DeserializeExplorerItems(const Jso
             continue;
         }
         const std::string type = ToLower(jsonutil::JsonStringOr(object, "type", ""));
-        const std::string key = jsonutil::JsonStringOr(object, "key", "");
+        std::string key = jsonutil::JsonStringOr(object, "key", "");
+        if (type == "folder") {
+            key = SanitizeFolderName(key);
+        }
         if (key.empty()) {
             continue;
         }
         if (type == "folder") {
-            items.push_back(ExplorerItem{ ExplorerItemKind::Folder, key });
+            items.push_back(ExplorerItem{ ExplorerItemKind::Folder, std::move(key) });
         } else if (type == "bind") {
-            items.push_back(ExplorerItem{ ExplorerItemKind::Bind, key });
+            items.push_back(ExplorerItem{ ExplorerItemKind::Bind, std::move(key) });
         }
     }
     return items;
@@ -556,9 +648,9 @@ HotkeyEntry BinderModule::Impl::DeserializeHotkey(const JsonObject& object) {
     if (const JsonObject* confirmation = jsonutil::JsonObjectOrNull(&object, "text_confirmation")) {
         hotkey.textConfirmation.enabled = jsonutil::JsonBoolOr(confirmation, "enabled", false);
         hotkey.textConfirmation.key =
-            static_cast<UINT>(jsonutil::JsonNumberOr<double>(confirmation, "key", kDefaultConfirmKey));
+            jsonutil::JsonNumberOr<UINT>(confirmation, "key", kDefaultConfirmKey);
         hotkey.textConfirmation.cancelKey =
-            static_cast<UINT>(jsonutil::JsonNumberOr<double>(confirmation, "cancel_key", kDefaultCancelKey));
+            jsonutil::JsonNumberOr<UINT>(confirmation, "cancel_key", kDefaultCancelKey);
         hotkey.textConfirmation.waitForResolution =
             jsonutil::JsonBoolOr(confirmation, "wait_for_resolution", true);
     }
@@ -627,37 +719,4 @@ HotkeyEntry BinderModule::Impl::DeserializeHotkey(const JsonObject& object) {
     }
 
     return hotkey;
-}
-
-void BinderModule::Impl::EnsureHotkeyOrderIds() {
-    for (const HotkeyEntry& hotkey : hotkeys) {
-        constexpr std::string_view prefix = "bind-";
-        if (!StartsWith(hotkey.orderId, prefix)) {
-            continue;
-        }
-        std::uint64_t value = 0;
-        bool valid = false;
-        for (const char ch : hotkey.orderId.substr(prefix.size())) {
-            if (ch < '0' || ch > '9') {
-                valid = false;
-                break;
-            }
-            valid = true;
-            value = value * 10 + static_cast<std::uint64_t>(ch - '0');
-        }
-        if (valid && value >= nextHotkeyOrderId) {
-            nextHotkeyOrderId = value + 1;
-        }
-    }
-
-    std::set<std::string> used;
-    for (HotkeyEntry& hotkey : hotkeys) {
-        if (!hotkey.orderId.empty() && used.insert(hotkey.orderId).second) {
-            continue;
-        }
-
-        do {
-            hotkey.orderId = AllocateHotkeyOrderId();
-        } while (!used.insert(hotkey.orderId).second);
-    }
 }

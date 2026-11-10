@@ -34,6 +34,7 @@ struct TextPatternHelperState {
     int validationLanguage = -1;
     std::string originalTriggerText{};
     bool originalTriggerPattern = false;
+    bool useGeneratedPattern = true;
     std::string workingTriggerText{};
     std::string sample{};
     std::string alternateSample{};
@@ -110,6 +111,7 @@ struct State {
     std::string selectedButtonsText{};
     std::vector<std::string> inputButtonsBulkDrafts{};
     std::string multiText{};
+    std::vector<HotkeyMessage> multiReference{};
     std::string scenarioAppendText{};
     int scenarioMessageFocusIndex = -1;
     int scenarioMessageFocusCaretByte = -1;

@@ -1,5 +1,7 @@
 #include "binder_module_impl.h"
 
+#include "samp_hooks.h"
+
 namespace {
 
 void EnsureTextTriggerRuntimeCache(TextTrigger& trigger) {
@@ -40,7 +42,6 @@ void BinderModule::Impl::EnsureInitialized() {
     LoadConfig();
     configLoaded = true;
     EnsureRootFolder();
-    RefreshNumbers();
     ConnectHooks();
 }
 
@@ -98,15 +99,8 @@ void BinderModule::Impl::ConnectHooks() {
 }
 
 int BinderModule::Impl::FindHotkeyIndexByOrderId(std::string_view orderId) const {
-    if (orderId.empty()) {
-        return -1;
-    }
-    for (std::size_t i = 0; i < hotkeys.size(); ++i) {
-        if (hotkeys[i].orderId == orderId) {
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
+    const auto entry = hotkeyIndexByOrderId.find(orderId);
+    return entry != hotkeyIndexByOrderId.end() ? entry->second : -1;
 }
 
 void BinderModule::Impl::Notify(
@@ -165,7 +159,8 @@ bool BinderModule::Impl::ShouldNotifyRunningHotkeyToggle(std::string_view source
 }
 
 bool BinderModule::Impl::ShouldBlockHelperCursorActivation(const HotkeyEntry& hotkey, std::string_view source) const {
-    return helperUiActive_ && !IsManualActivationSource(source) && HasCursorCondition(hotkey.conditions);
+    return helperUiActive_ && source != "quick_menu"
+        && !IsManualActivationSource(source) && HasCursorCondition(hotkey.conditions);
 }
 
 bool BinderModule::Impl::ConditionsBlockHotkeyStart(
@@ -189,7 +184,7 @@ bool BinderModule::Impl::ConditionsBlockHotkeyStart(
 void BinderModule::Impl::ResetInputState() {
     keyTracker.Reset();
     pressedKeys.clear();
-    asyncKeysDown.fill(false);
+    waitForBindHotkeysRelease = true;
     capture.Stop();
     hotkeys::ResetCapturePopupState(capturePopupState);
     captureTarget = CaptureTarget::None;
@@ -202,8 +197,8 @@ void BinderModule::Impl::ResetInputState() {
     ResetQuickMenuVisualState();
 
     if (inputDialog) {
-        if (inputDialog->hotkeyIndex >= 0 && inputDialog->hotkeyIndex < static_cast<int>(hotkeys.size())) {
-            hotkeys[inputDialog->hotkeyIndex].awaitingInput = false;
+        if (const int index = FindHotkeyIndexByRuntimeId(inputDialog->hotkeyRuntimeId); index >= 0) {
+            hotkeys[static_cast<std::size_t>(index)].awaitingInput = false;
         }
         inputDialog.reset();
     }
@@ -223,6 +218,12 @@ void BinderModule::Impl::SyncPressedKeysWithAsyncState() {
         }
     };
 
+    // WndProc can update the tracker between polls, including a normalized
+    // modifier key-up while the other physical modifier is still held.
+    std::array<bool, 256> trackedKeys{};
+    for (const UINT key : pressedKeys) {
+        trackedKeys[key] = true;
+    }
     bool changed = false;
     for (UINT key = 1; key <= 0xFF; ++key) {
         if (::hotkeys::NormalizeKey(key) != key || !::hotkeys::IsHotkeyKey(key)) {
@@ -230,12 +231,10 @@ void BinderModule::Impl::SyncPressedKeysWithAsyncState() {
         }
 
         const bool down = isKeyDown(key);
-        bool& wasDown = asyncKeysDown[static_cast<std::size_t>(key)];
-        if (down == wasDown) {
+        if (down == trackedKeys[key]) {
             continue;
         }
 
-        wasDown = down;
         if (down) {
             keyTracker.KeyDown(key);
         } else {
@@ -307,12 +306,13 @@ void BinderModule::Impl::Shutdown(bool flushPendingConfig) {
         pendingConfigMutationCount_ = 0;
     }
 
-    if (inputDialog && inputDialog->hotkeyIndex >= 0 && inputDialog->hotkeyIndex < static_cast<int>(hotkeys.size())) {
-        hotkeys[inputDialog->hotkeyIndex].awaitingInput = false;
+    if (tagsModule) {
+        for (const RunningBind& running : runningBinds) {
+            tagsModule->ConsumePendingBindDelayOverride(running.hotkeyRuntimeId);
+        }
     }
 
     editor.active = false;
-    inputDialog.reset();
     runningBinds.clear();
     outgoingGuards.clear();
     incomingChatEchoGuards.clear();
@@ -343,7 +343,6 @@ void BinderModule::Impl::ReloadConfig() {
     LoadConfig();
     configLoaded = true;
     EnsureRootFolder();
-    RefreshNumbers();
     ConnectHooks();
     debuglog::WriteInfo(
         "BinderModule::ReloadConfig done categories=%llu hotkeys=%llu",
@@ -394,11 +393,14 @@ bool BinderModule::Impl::OnWindowMessage(UINT message, WPARAM wparam, LPARAM lpa
         return false;
     }
 
+    if (message == WM_CANCELMODE || message == WM_CAPTURECHANGED) {
+        quickMenuPressedRuntimeId = 0;
+    }
+
     if (quickMenuOpen && IsQuickMenuMouseButtonMessage(message)) {
         const int clientX = GET_X_LPARAM(lparam);
         const int clientY = GET_Y_LPARAM(lparam);
-        quickMenuMouseClientPos = ImVec2(static_cast<float>(clientX), static_cast<float>(clientY));
-        quickMenuMouseClientPosValid = true;
+        TrackQuickMenuMouseButton(message, ImVec2(static_cast<float>(clientX), static_cast<float>(clientY)));
         const bool hasQuickMenuRect = quickMenuSize.x > 0.0f && quickMenuSize.y > 0.0f;
         const bool insideQuickMenu = hasQuickMenuRect
             && static_cast<float>(clientX) >= quickMenuPos.x
@@ -426,6 +428,7 @@ bool BinderModule::Impl::OnWindowMessage(UINT message, WPARAM wparam, LPARAM lpa
     bool saved = false;
     std::vector<UINT> capturedKeys;
     if (capture.Active() && capture.OnWindowMessage(message, wparam, canceled, saved, capturedKeys)) {
+        waitForBindHotkeysRelease = true;
         if (saved) {
             if (!ApplyCapturedKeys(capturedKeys)) {
                 capture.Start(capturedKeys);
@@ -440,7 +443,11 @@ bool BinderModule::Impl::OnWindowMessage(UINT message, WPARAM wparam, LPARAM lpa
     }
 
     const auto keyInfo = ::hotkeys::GetMessageKeyInfo(message, wparam);
-    if (keyInfo && keyInfo->isDown && ActivatePendingTextConfirmations(keyInfo->keyCode)) {
+    const bool repeatedKeyDown = (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
+        && (lparam & (1L << 30)) != 0;
+    if (keyInfo && keyInfo->isDown && !repeatedKeyDown && !WantsInputCapture()
+        && ActivatePendingTextConfirmations(keyInfo->keyCode)) {
+        waitForBindHotkeysRelease = true;
         return true;
     }
 
@@ -601,11 +608,19 @@ std::string BinderModule::Impl::QuickMenuHotkeyText() const {
 }
 
 bool BinderModule::Impl::IsQuickMenuComboPressed() const {
-    return ::hotkeys::ContainsCombo(pressedKeys, CurrentQuickMenuHotkey(), HotkeyMode::ModifierTrigger);
+    const auto isPressed = [&](const UINT key) {
+        return std::find(pressedKeys.begin(), pressedKeys.end(), key) != pressedKeys.end();
+    };
+    // Both the tracker and the stored quick-menu shortcut use normalized keys.
+    return quickMenuHotkey.empty()
+        ? isPressed(kDefaultQuickMenuFallback)
+        : std::all_of(quickMenuHotkey.begin(), quickMenuHotkey.end(), isPressed);
 }
 
 bool BinderModule::Impl::IsMainWindowHotkeyPressed() const {
-    return ::hotkeys::ComboMatch(pressedKeys, UiSettings::Instance().MenuToggleHotkey(), HotkeyMode::ModifierTrigger);
+    const auto& menuHotkey = UiSettings::Instance().MenuToggleHotkey();
+    return pressedKeys.size() == menuHotkey.size()
+        && ::hotkeys::ComboMatch(pressedKeys, menuHotkey, HotkeyMode::ModifierTrigger);
 }
 
 bool BinderModule::Impl::CaptureUsesEditorPopup() const {
@@ -650,10 +665,18 @@ void BinderModule::Impl::ProcessHotkeys() {
     const double now = static_cast<double>(GetTickCount64());
 
     if (pressedKeys.empty()) {
+        waitForBindHotkeysRelease = false;
         for (HotkeyEntry& hotkey : hotkeys) {
             hotkey.comboActive = false;
             hotkey.lastRepeatPressed.clear();
         }
+        return;
+    }
+
+    if (WantsInputCapture()) {
+        waitForBindHotkeysRelease = true;
+    }
+    if (waitForBindHotkeysRelease) {
         return;
     }
 
@@ -665,64 +688,77 @@ void BinderModule::Impl::ProcessHotkeys() {
             HotkeyMode::ModifierTrigger);
     if (quickMenuOpen
         || IsQuickMenuComboPressed()
-        || inputDialog.has_value()
         || IsMainWindowHotkeyPressed()
         || targetSelectionActive_
         || targetSelectorHotkeyPressed) {
         return;
     }
 
+    const auto normalizedPressed = ::hotkeys::NormalizeCombo(pressedKeys, HotkeyMode::ModifierTrigger);
     for (std::size_t i = 0; i < hotkeys.size(); ++i) {
         HotkeyEntry& hotkey = hotkeys[i];
-        if (!IsHotkeyEffectivelyEnabled(hotkey) || hotkey.keys.empty()) {
+        const bool comboMatches = hotkey.hotkeyMode == HotkeyMode::OrderedCombo
+            ? hotkey.keys == pressedKeys
+            : hotkey.keys == normalizedPressed;
+        const bool comboNow = comboMatches && IsHotkeyEffectivelyEnabled(hotkey);
+        if (!comboNow) {
             hotkey.comboActive = false;
             hotkey.lastRepeatPressed.clear();
             continue;
         }
 
-        const bool comboNow = ::hotkeys::ComboMatch(pressedKeys, hotkey.keys, hotkey.hotkeyMode);
         if (hotkey.repeatMode) {
-            if (comboNow) {
-                const bool freshPress = hotkey.lastRepeatPressed.empty()
-                    || !::hotkeys::ComboMatch(hotkey.lastRepeatPressed, hotkey.keys, hotkey.hotkeyMode);
-                if (IsHotkeyRunning(static_cast<int>(i))) {
-                    if (freshPress) {
-                        TryEnqueueHotkey(static_cast<int>(i), 0, "hotkey", "");
-                        hotkey.lastActivatedAtMs = now;
-                    }
-                    hotkey.lastRepeatPressed = pressedKeys;
-                    continue;
-                }
-
-                const int interval = std::max(hotkey.repeatIntervalMs, kMinMessageIntervalMs);
-                if (freshPress || now >= hotkey.lastActivatedAtMs + interval) {
+            const bool freshPress = hotkey.lastRepeatPressed.empty()
+                || !::hotkeys::ComboMatch(hotkey.lastRepeatPressed, hotkey.keys, hotkey.hotkeyMode);
+            if (IsHotkeyRunning(static_cast<int>(i))) {
+                if (freshPress) {
                     TryEnqueueHotkey(static_cast<int>(i), 0, "hotkey", "");
                     hotkey.lastActivatedAtMs = now;
-                    hotkey.lastRepeatPressed = pressedKeys;
                 }
-            } else {
-                hotkey.lastRepeatPressed.clear();
-                hotkey.comboActive = false;
+                hotkey.lastRepeatPressed = pressedKeys;
+                continue;
+            }
+
+            const int interval = std::max(hotkey.repeatIntervalMs, kMinMessageIntervalMs);
+            if (freshPress || now >= hotkey.lastActivatedAtMs + interval) {
+                TryEnqueueHotkey(static_cast<int>(i), 0, "hotkey", "");
+                hotkey.lastActivatedAtMs = now;
+                hotkey.lastRepeatPressed = pressedKeys;
             }
             continue;
         }
 
-        if (comboNow && !hotkey.comboActive) {
+        if (!hotkey.comboActive) {
             if (now >= hotkey.debounceUntilMs) {
                 TryEnqueueHotkey(static_cast<int>(i), 0, "hotkey", "");
                 hotkey.debounceUntilMs = now + kHotkeyDebounceMs;
             }
             hotkey.comboActive = true;
-        } else if (!comboNow) {
-            hotkey.comboActive = false;
         }
     }
 }
 
 void BinderModule::Impl::ProcessRunningBinds() {
+    if (runningBinds.empty()) {
+        return;
+    }
     const double now = static_cast<double>(GetTickCount64());
-    for (std::size_t i = 0; i < runningBinds.size();) {
+    // A new run can be queued by the current step. Dispatch it on the next tick,
+    // so mutually starting binds cannot run an unbounded loop in a single frame.
+    const std::uint64_t lastSequence = runningBinds.back().sequence;
+    const auto seekRun = [&](std::size_t& index, std::uint64_t sequence) {
+        if (index < runningBinds.size() && runningBinds[index].sequence == sequence) {
+            return true;
+        }
+        const auto run = std::lower_bound(
+            runningBinds.begin(), runningBinds.end(), sequence,
+            [](const RunningBind& candidate, std::uint64_t value) { return candidate.sequence < value; });
+        index = static_cast<std::size_t>(run - runningBinds.begin());
+        return run != runningBinds.end() && run->sequence == sequence;
+    };
+    for (std::size_t i = 0; i < runningBinds.size() && runningBinds[i].sequence <= lastSequence;) {
         const std::uint64_t currentRuntimeId = runningBinds[i].hotkeyRuntimeId;
+        const std::uint64_t currentSequence = runningBinds[i].sequence;
         RunningBind& running = runningBinds[i];
         const int hotkeyIndex = FindHotkeyIndexByRuntimeId(currentRuntimeId);
         if (hotkeyIndex < 0) {
@@ -765,34 +801,35 @@ void BinderModule::Impl::ProcessRunningBinds() {
                 dispatched = DoSend(finalText, message.method, currentRuntimeId);
             }
         }
+        if (!seekRun(i, currentSequence)) {
+            continue;
+        }
         if (!dispatched) {
             ++i;
             continue;
         }
 
-        ++running.messageIndex;
-        const bool hasNextMessage = running.messageIndex < hotkey.messages.size();
+        // Sending can append a bind through the outgoing hook and reallocate the queue.
+        RunningBind& updated = runningBinds[i];
+        const std::size_t nextMessageIndex = ++updated.messageIndex;
+        const bool hasNextMessage = nextMessageIndex < hotkey.messages.size();
+        const std::optional<int> delayOverrideMs =
+            tagsModule ? tagsModule->ConsumePendingBindDelayOverride(currentRuntimeId) : std::nullopt;
         if (hasNextMessage) {
-            const std::optional<int> delayOverrideMs =
-                tagsModule ? tagsModule->ConsumePendingBindDelayOverride(currentRuntimeId) : std::nullopt;
-            running.remainingDelayMs = 0.0;
-            const int nextDelayMs = delayOverrideMs.has_value() ? *delayOverrideMs : message.intervalMs;
-            running.nextAtMs = now + std::max(nextDelayMs, kMinMessageIntervalMs);
+            const int nextDelayMs = std::max(delayOverrideMs.value_or(message.intervalMs), kMinMessageIntervalMs);
+            updated.remainingDelayMs = updated.paused ? nextDelayMs : 0.0;
+            updated.nextAtMs = now + nextDelayMs;
         }
 
         ExecutePendingBindTagActions(currentRuntimeId);
         ExecutePendingCommandDispatches(currentRuntimeId);
 
-        const bool currentStillRunning = i < runningBinds.size() && runningBinds[i].hotkeyRuntimeId == currentRuntimeId;
-        if (!hasNextMessage) {
-            if (currentStillRunning) {
-                runningBinds.erase(runningBinds.begin() + static_cast<std::ptrdiff_t>(i));
-            }
-            StartPendingSelfRestart(currentRuntimeId);
+        if (!seekRun(i, currentSequence)) {
             continue;
         }
-
-        if (!currentStillRunning) {
+        if (!hasNextMessage) {
+            runningBinds.erase(runningBinds.begin() + static_cast<std::ptrdiff_t>(i));
+            StartPendingSelfRestart(currentRuntimeId);
             continue;
         }
 
@@ -891,6 +928,9 @@ bool BinderModule::Impl::ResumeHotkey(int index) {
     if (!running || !running->paused) {
         return false;
     }
+    if (tagsModule && tagsModule->HasPendingBindWait(running->hotkeyRuntimeId)) {
+        return false;
+    }
 
     const double now = static_cast<double>(GetTickCount64());
     running->paused = false;
@@ -922,12 +962,11 @@ void BinderModule::Impl::StopHotkeyByRuntimeId(std::uint64_t runtimeId) {
         return;
     }
 
-    if (inputDialog
-        && inputDialog->hotkeyIndex >= 0
-        && inputDialog->hotkeyIndex < static_cast<int>(hotkeys.size())
-        && hotkeys[static_cast<std::size_t>(inputDialog->hotkeyIndex)].runtimeId == runtimeId) {
-        hotkeys[static_cast<std::size_t>(inputDialog->hotkeyIndex)].awaitingInput = false;
+    if (inputDialog && inputDialog->hotkeyRuntimeId == runtimeId) {
         inputDialog.reset();
+    }
+    if (tagsModule) {
+        tagsModule->ConsumePendingBindDelayOverride(runtimeId);
     }
 
     if (const int hotkeyIndex = FindHotkeyIndexByRuntimeId(runtimeId); hotkeyIndex >= 0) {
@@ -1037,9 +1076,13 @@ void BinderModule::Impl::StartRunningBind(
     std::string activationText,
     TextTriggerCaptures triggerCaptures,
     std::string bindCommand) {
-    const bool alreadyRunning = FindRunningBind(hotkey.runtimeId) != nullptr;
-    if (hotkey.runtimeId == 0 || alreadyRunning) {
+    if (hotkey.runtimeId == 0 || FindRunningBind(hotkey.runtimeId) != nullptr) {
         return;
+    }
+    // Another bind may stop and restart this bind before TagsModule::Tick has
+    // discarded waits from the previous run.
+    if (tagsModule) {
+        tagsModule->ResetBindExecution(hotkey.runtimeId);
     }
 
     if (triggerCaptures.program) {
@@ -1053,6 +1096,7 @@ void BinderModule::Impl::StartRunningBind(
     const BinderCategory* category = FindCategoryById(hotkey.categoryId);
     runningBinds.push_back(RunningBind{
         hotkey.runtimeId,
+        nextRunningBindSequence++,
         hotkey.categoryId,
         category ? category->name : std::string{},
         std::move(inputValues),
@@ -1068,6 +1112,9 @@ void BinderModule::Impl::StartRunningBind(
 }
 
 void BinderModule::Impl::PruneOutgoingGuards() {
+    if (outgoingGuards.empty()) {
+        return;
+    }
     const double now = static_cast<double>(GetTickCount64());
     outgoingGuards.erase(
         std::remove_if(outgoingGuards.begin(), outgoingGuards.end(), [&](const OutgoingGuard& guard) {
@@ -1096,6 +1143,9 @@ void BinderModule::Impl::RegisterOutgoingGuard(std::string kind, std::string tex
 }
 
 bool BinderModule::Impl::ConsumeOutgoingGuard(std::string_view kind, std::string_view text) {
+    if (outgoingGuards.empty()) {
+        return false;
+    }
     std::string normalized = NormalizeActivationText(text);
     if (kind == "command" && !normalized.empty() && normalized.front() != '/') {
         normalized.insert(normalized.begin(), '/');
@@ -1104,8 +1154,9 @@ bool BinderModule::Impl::ConsumeOutgoingGuard(std::string_view kind, std::string
         return false;
     }
 
+    const double now = static_cast<double>(GetTickCount64());
     for (auto it = outgoingGuards.begin(); it != outgoingGuards.end(); ++it) {
-        if (it->kind == kind && it->text == normalized) {
+        if (it->expiresAtMs > now && it->kind == kind && it->text == normalized) {
             outgoingGuards.erase(it);
             return true;
         }
@@ -1114,6 +1165,9 @@ bool BinderModule::Impl::ConsumeOutgoingGuard(std::string_view kind, std::string
 }
 
 void BinderModule::Impl::PruneIncomingChatEchoGuards() {
+    if (incomingChatEchoGuards.empty()) {
+        return;
+    }
     const double now = static_cast<double>(GetTickCount64());
     incomingChatEchoGuards.erase(
         std::remove_if(incomingChatEchoGuards.begin(), incomingChatEchoGuards.end(), [&](const IncomingChatEchoGuard& guard) {
@@ -1155,6 +1209,9 @@ void BinderModule::Impl::RegisterIncomingChatEchoGuard(std::string text) {
 bool BinderModule::Impl::ConsumeIncomingChatEchoGuard(
     std::string_view normalizedText,
     std::string_view normalizedPrefixedText) {
+    if (incomingChatEchoGuards.empty()) {
+        return false;
+    }
     const auto matchesGuard = [](std::string_view candidate, const IncomingChatEchoGuard& guard) {
         if (candidate.empty() || guard.text.empty()) {
             return false;
@@ -1168,8 +1225,10 @@ bool BinderModule::Impl::ConsumeIncomingChatEchoGuard(
         return ContainsNoCase(candidate, guard.localPlayerName) && EndsWith(candidate, guard.text);
     };
 
+    const double now = static_cast<double>(GetTickCount64());
     for (auto it = incomingChatEchoGuards.begin(); it != incomingChatEchoGuards.end(); ++it) {
-        if (matchesGuard(normalizedText, *it) || matchesGuard(normalizedPrefixedText, *it)) {
+        if (it->expiresAtMs > now
+            && (matchesGuard(normalizedText, *it) || matchesGuard(normalizedPrefixedText, *it))) {
             incomingChatEchoGuards.erase(it);
             return true;
         }
@@ -1333,7 +1392,7 @@ bool BinderModule::Impl::OnOutgoingCommand(const std::string& text) {
         handled = OnTextTriggerEvent(normalized, "outgoing_command");
     }
 
-    handled = DispatchCommandTrigger(normalized, 0) || handled;
+    handled = DispatchCommandTrigger(normalized, 0, !consumedGuard) || handled;
     return handled;
 }
 
@@ -1372,7 +1431,7 @@ void BinderModule::Impl::OnIncomingMessage(const IncomingMessageEvent& message) 
     const double now = static_cast<double>(GetTickCount64());
     for (std::size_t i = 0; i < hotkeys.size(); ++i) {
         HotkeyEntry& hotkey = hotkeys[i];
-        if (!IsHotkeyEffectivelyEnabled(hotkey)) {
+        if (!hotkey.textTrigger.enabled || !IsHotkeyEffectivelyEnabled(hotkey)) {
             continue;
         }
 
@@ -1427,10 +1486,14 @@ void BinderModule::Impl::ExpireTextConfirmations() {
 }
 
 bool BinderModule::Impl::ActivatePendingTextConfirmations(UINT keyCode) {
+    const double now = static_cast<double>(GetTickCount64());
     bool handled = false;
     for (std::size_t i = 0; i < hotkeys.size(); ++i) {
         HotkeyEntry& hotkey = hotkeys[i];
         if (!hotkey.waitingTextConfirmation) {
+            continue;
+        }
+        if (hotkey.textConfirmationDeadlineMs > 0.0 && now >= hotkey.textConfirmationDeadlineMs) {
             continue;
         }
         if (!IsHotkeyEffectivelyEnabled(hotkey)) {
@@ -1486,19 +1549,18 @@ bool BinderModule::Impl::ActivatePendingTextConfirmations(UINT keyCode) {
 }
 
 bool BinderModule::Impl::MatchTextTrigger(
-    const std::string& source,
+    const std::string& normalizedSource,
     HotkeyEntry& hotkey,
     TextTriggerCaptures* captures) {
     if (captures) {
         *captures = {};
     }
     TextTrigger& trigger = hotkey.textTrigger;
-    if (!trigger.enabled || Trim(trigger.text).empty()) {
+    if (!trigger.enabled || trigger.text.empty()) {
         return false;
     }
 
     EnsureTextTriggerRuntimeCache(trigger);
-    const std::string normalizedSource = NormalizeTriggerText(source);
     const std::string& normalizedTarget = trigger.runtimeNormalizedText;
     if (normalizedTarget.empty()) {
         return false;
@@ -1564,13 +1626,17 @@ bool BinderModule::Impl::TryDispatchTextTriggerMatch(
 }
 
 bool BinderModule::Impl::OnTextTriggerEvent(const std::string& sourceText, std::string_view sourceKind) {
+    const std::string normalizedText = NormalizeTriggerText(sourceText);
+    if (normalizedText.empty()) {
+        return false;
+    }
     const double now = static_cast<double>(GetTickCount64());
     bool handled = false;
     for (std::size_t i = 0; i < hotkeys.size(); ++i) {
         HotkeyEntry& hotkey = hotkeys[i];
         TextTriggerCaptures triggerCaptures;
-        if (!IsHotkeyEffectivelyEnabled(hotkey)
-            || !MatchTextTrigger(sourceText, hotkey, &triggerCaptures)) {
+        if (!hotkey.textTrigger.enabled || !IsHotkeyEffectivelyEnabled(hotkey)
+            || !MatchTextTrigger(normalizedText, hotkey, &triggerCaptures)) {
             continue;
         }
         handled = TryDispatchTextTriggerMatch(
@@ -1637,7 +1703,7 @@ bool BinderModule::Impl::TryEnqueueHotkey(
     }
 
     if (!hotkey.inputs.empty()) {
-        if (inputDialog.has_value() && inputDialog->hotkeyIndex != index) {
+        if (inputDialog && inputDialog->hotkeyRuntimeId != hotkey.runtimeId) {
             Notify(
                 NotificationGroup::BinderErrors,
                 NotificationSeverity::Warning,
@@ -1647,7 +1713,7 @@ bool BinderModule::Impl::TryEnqueueHotkey(
         }
 
         InputDialogState dialog;
-        dialog.hotkeyIndex = index;
+        dialog.hotkeyRuntimeId = hotkey.runtimeId;
         dialog.startDelayMs = startDelayMs;
         dialog.activationSource = std::string(source);
         dialog.activationText = sourceText;
@@ -1688,7 +1754,10 @@ void BinderModule::Impl::SendExpandedText(
     case 0: {
         const std::string decoratedText = DecorateDialogLocalChatText(expandedText, sampApi);
         const auto [messageText, color] = ParseLeadingChatColor(decoratedText);
-        if (!sampApi || !sampApi->memoryAddMessageSamp(messageText, color, true)) {
+        if (Trim(messageText).empty()) {
+            break;
+        }
+        if (!sampApi || !sampApi->memoryAddMessageSamp(messageText, color)) {
             Notify(NotificationGroup::BinderErrors, NotificationSeverity::Error, UiSettings::Instance().Text(UiText::ToastSendLocalFailed), 2500.0);
         }
         break;
@@ -1697,7 +1766,8 @@ void BinderModule::Impl::SendExpandedText(
     {
         RegisterOutgoingGuard(!expandedText.empty() && expandedText.front() == '/' ? "command" : "chat", expandedText);
         RegisterOutgoingGuard("echo", NormalizeTriggerText(expandedText));
-        if (!sampApi || !sampApi->process_chat_input(expandedText, true)) {
+        const SampHooks::OutgoingInputTransformScope alreadyExpanded(expandedText, true);
+        if (!sampApi || !sampApi->process_chat_input(expandedText)) {
             Notify(NotificationGroup::BinderErrors, NotificationSeverity::Error, UiSettings::Instance().Text(UiText::ToastSendSampFailed), 2500.0);
         }
         break;
@@ -1720,7 +1790,8 @@ void BinderModule::Impl::SendExpandedText(
             preview.c_str());
         RegisterOutgoingGuard(sendKind, expandedText);
         RegisterOutgoingGuard("echo", NormalizeTriggerText(expandedText));
-        const bool ok = sampApi && sampApi->send_chat(expandedText, true);
+        const SampHooks::OutgoingInputTransformScope alreadyExpanded(expandedText, true);
+        const bool ok = sampApi && sampApi->send_chat(expandedText);
         if (!ok) {
             const std::string error = sampApi ? sampApi->lastError() : "SampApi is null";
             debuglog::WriteError(
@@ -1742,7 +1813,7 @@ void BinderModule::Impl::SendExpandedText(
     case 3:
         break;
     case 4:
-        if (!sampApi || !sampApi->Set_ChatInputText(expandedText, false, true)) {
+        if (!sampApi || !sampApi->Set_ChatInputText(expandedText, false)) {
             Notify(NotificationGroup::BinderErrors, NotificationSeverity::Error, UiSettings::Instance().Text(UiText::ToastInsertChatFailed), 2500.0);
         } else if (cursorIntents) {
             if (cursorIntents->sampChat.valid
@@ -1766,7 +1837,7 @@ void BinderModule::Impl::SendExpandedText(
         }
         break;
     case 5:
-        if (!sampApi || !sampApi->Set_ChatInputText(expandedText, true, true)) {
+        if (!sampApi || !sampApi->Set_ChatInputText(expandedText, true)) {
             Notify(NotificationGroup::BinderErrors, NotificationSeverity::Error, UiSettings::Instance().Text(UiText::ToastOpenChatFailed), 2500.0);
         } else if (cursorIntents) {
             if (cursorIntents->sampChat.valid
@@ -1796,7 +1867,7 @@ void BinderModule::Impl::SendExpandedText(
         }
         {
             const TagsModule::DialogInputSetResult result =
-                tagsModule->SetActiveDialogInputTextAuto(expandedText, cursorIntents, true);
+                tagsModule->SetActiveDialogInputTextAuto(expandedText, cursorIntents, false);
             if (!result.ok) {
                 debuglog::WriteError("Binder dialog input auto-send failed: %s", result.error.c_str());
                 Notify(NotificationGroup::SampDialogErrors, NotificationSeverity::Error, UiSettings::Instance().Text(UiText::ToastInsertDialogFailed), 2500.0);
@@ -1845,7 +1916,8 @@ bool BinderModule::Impl::DoSend(const std::string& text, int method, std::uint64
     }
     const bool skipIfEmpty = tagsModule && sourceRuntimeId != 0
         && tagsModule->ConsumeCurrentDispatchSkipIfEmpty(sourceRuntimeId);
-    if (skipIfEmpty && Trim(expandedText).empty()) {
+    if ((skipIfEmpty && Trim(expandedText).empty())
+        || (method >= 0 && method <= 2 && Trim(expandedText).empty())) {
         return true;
     }
 

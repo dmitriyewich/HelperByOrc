@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <map>
 #include <optional>
@@ -11,6 +12,9 @@
 #include <vector>
 
 namespace jsonutil {
+
+// Leave room for the extra containers added when legacy Binder folders are migrated.
+inline constexpr std::size_t kMaxJsonNestingDepth = 132;
 
 struct JsonValue;
 using JsonObject = std::map<std::string, JsonValue>;

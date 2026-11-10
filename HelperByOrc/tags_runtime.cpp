@@ -69,6 +69,26 @@ void TagsModule::Impl::PopContext() const {
     }
 }
 
+void TagsModule::Impl::ResetBindExecution(std::uint64_t runtimeId) {
+    const auto belongsToBind = [runtimeId](const auto& entry) { return entry.runtimeId == runtimeId; };
+    std::erase_if(pendingBindDelayOverrides_, belongsToBind);
+    std::erase_if(pendingDialogWaits_, belongsToBind);
+    std::erase_if(arzDialogTransitionBaselines_, belongsToBind);
+    std::erase_if(pendingKeyHoldWaits_, belongsToBind);
+    std::erase_if(pendingArzDialogQueryWaits_, belongsToBind);
+    std::erase_if(readyArzDialogQueries_, belongsToBind);
+    std::erase_if(waitIfRuntimeStates_, belongsToBind);
+    std::erase(blockedCurrentDispatchRuntimes_, runtimeId);
+    std::erase(skippedCurrentDispatchRuntimes_, runtimeId);
+    std::erase(skipEmptyCurrentDispatchRuntimes_, runtimeId);
+}
+
+bool TagsModule::Impl::HasPendingBindWait(std::uint64_t runtimeId) const {
+    return HasPendingKeyHoldWait(runtimeId)
+        || HasPendingDialogWait(runtimeId)
+        || HasPendingArzDialogQueryWait(runtimeId);
+}
+
 std::optional<int> TagsModule::Impl::ConsumePendingBindDelayOverride(std::uint64_t runtimeId) const {
     if (runtimeId == 0) {
         return std::nullopt;
@@ -106,6 +126,15 @@ bool TagsModule::Impl::ConsumeCurrentDispatchSkipped(std::uint64_t runtimeId) co
         return false;
     }
 
+    std::erase_if(readyArzDialogQueries_, [runtimeId](const ReadyArzDialogQuery& ready) {
+        return ready.runtimeId == runtimeId;
+    });
+    const auto transition = std::find_if(
+        arzDialogTransitionBaselines_.begin(), arzDialogTransitionBaselines_.end(),
+        [runtimeId](const ArzDialogTransitionBaseline& baseline) { return baseline.runtimeId == runtimeId; });
+    if (transition != arzDialogTransitionBaselines_.end()) {
+        transition->listItemSubmittedInDispatch = false;
+    }
     const auto it =
         std::find(skippedCurrentDispatchRuntimes_.begin(), skippedCurrentDispatchRuntimes_.end(), runtimeId);
     if (it == skippedCurrentDispatchRuntimes_.end()) {
@@ -139,6 +168,9 @@ bool TagsModule::Impl::ConsumeCurrentDispatchSkipIfEmpty(std::uint64_t runtimeId
 }
 
 void TagsModule::Impl::Tick(bool sampReady) {
+    if (evaluationThreadId_.load(std::memory_order_relaxed) == 0) {
+        evaluationThreadId_.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    }
     const std::uint64_t now = GetTickCount64();
     if (++tickGeneration_ == 0) {
         tickGeneration_ = 1;
@@ -203,6 +235,7 @@ void TagsModule::Impl::RefreshSampSessionState(bool sampReady) {
     }
     onlineCountCache_ = {};
     myCarSampIdCache_ = {};
+    targetTracker_ = {};
     sampSessionActive_ = active;
     sampSessionKey_ = playerPool;
 
@@ -314,7 +347,8 @@ void TagsModule::Impl::ClearPendingDialogWait(std::uint64_t runtimeId) {
 void TagsModule::Impl::RememberArzDialogTransitionBaseline(
     std::uint64_t runtimeId,
     int dialogId,
-    std::uint64_t dialogGeneration) {
+    std::uint64_t dialogGeneration,
+    bool listItemSubmittedInDispatch) {
     if (runtimeId == 0 || dialogId < 0 || dialogGeneration == 0) {
         return;
     }
@@ -326,9 +360,10 @@ void TagsModule::Impl::RememberArzDialogTransitionBaseline(
         it != arzDialogTransitionBaselines_.end()) {
         it->dialogId = dialogId;
         it->dialogGeneration = dialogGeneration;
+        it->listItemSubmittedInDispatch |= listItemSubmittedInDispatch;
     } else {
         arzDialogTransitionBaselines_.push_back(
-            ArzDialogTransitionBaseline{ runtimeId, dialogId, dialogGeneration });
+            ArzDialogTransitionBaseline{ runtimeId, dialogId, dialogGeneration, listItemSubmittedInDispatch });
     }
 
     debuglog::WriteInfo(
@@ -393,15 +428,6 @@ void TagsModule::Impl::ClearPendingKeyHoldWaitsByKeyCode(unsigned int keyCode) c
     }
 
     for (const std::uint64_t runtimeId : runtimesToResume) {
-        if (runtimeId == 0
-            || !binderModule_->IsRuntimeActive(runtimeId)
-            || !binderModule_->IsRuntimePaused(runtimeId)
-            || HasPendingKeyHoldWait(runtimeId)
-            || HasPendingDialogWait(runtimeId)
-            || HasPendingArzDialogQueryWait(runtimeId)) {
-            continue;
-        }
-
         binderModule_->ResumeRuntime(runtimeId);
     }
 }
@@ -425,7 +451,8 @@ bool TagsModule::Impl::HasPendingKeyHoldWait(std::uint64_t runtimeId) const {
 void TagsModule::Impl::QueuePendingArzDialogQueryWait(
     std::uint64_t runtimeId,
     PendingArzDialogQueryKind kind,
-    std::uint64_t deadlineAtMs) const {
+    std::uint64_t deadlineAtMs,
+    std::uint64_t dialogGeneration) const {
     if (runtimeId == 0) {
         return;
     }
@@ -441,7 +468,7 @@ void TagsModule::Impl::QueuePendingArzDialogQueryWait(
         return;
     }
 
-    pendingArzDialogQueryWaits_.push_back(PendingArzDialogQueryWait{ runtimeId, kind, deadlineAtMs });
+    pendingArzDialogQueryWaits_.push_back(PendingArzDialogQueryWait{ runtimeId, kind, deadlineAtMs, dialogGeneration });
 }
 
 bool TagsModule::Impl::HasPendingArzDialogQueryWait(std::uint64_t runtimeId) const {
@@ -452,9 +479,11 @@ bool TagsModule::Impl::HasPendingArzDialogQueryWait(std::uint64_t runtimeId) con
             [&](const PendingArzDialogQueryWait& wait) { return wait.runtimeId == runtimeId; });
 }
 
-bool TagsModule::Impl::ConsumeReadyArzDialogQuery(std::uint64_t runtimeId, PendingArzDialogQueryKind kind) const {
+std::optional<std::uint64_t> TagsModule::Impl::FindReadyArzDialogQuery(
+    std::uint64_t runtimeId,
+    PendingArzDialogQueryKind kind) const {
     if (runtimeId == 0) {
-        return false;
+        return std::nullopt;
     }
 
     const auto it = std::find_if(
@@ -464,11 +493,10 @@ bool TagsModule::Impl::ConsumeReadyArzDialogQuery(std::uint64_t runtimeId, Pendi
             return ready.runtimeId == runtimeId && ready.kind == kind;
         });
     if (it == readyArzDialogQueries_.end()) {
-        return false;
+        return std::nullopt;
     }
 
-    readyArzDialogQueries_.erase(it);
-    return true;
+    return it->dialogGeneration;
 }
 
 void TagsModule::Impl::MarkCurrentDispatchBlocked(std::uint64_t runtimeId) const {
@@ -557,13 +585,7 @@ void TagsModule::Impl::ProcessPendingKeyHoldWaits() {
         }
 
         it = pendingKeyHoldWaits_.erase(it);
-        if (binderModule_->IsRuntimeActive(runtimeId)
-            && binderModule_->IsRuntimePaused(runtimeId)
-            && !HasPendingKeyHoldWait(runtimeId)
-            && !HasPendingDialogWait(runtimeId)
-            && !HasPendingArzDialogQueryWait(runtimeId)) {
-            binderModule_->ResumeRuntime(runtimeId);
-        }
+        binderModule_->ResumeRuntime(runtimeId);
     }
 }
 
@@ -580,10 +602,23 @@ void TagsModule::Impl::ProcessPendingArzDialogQueryWaits() {
     }
 
     const std::uint64_t now = GetTickCount64();
+    const std::uint64_t dialogGeneration = arizonaCefDialogs_ ? arizonaCefDialogs_->LastDialogGeneration() : 0;
     for (auto it = pendingArzDialogQueryWaits_.begin(); it != pendingArzDialogQueryWaits_.end();) {
         const std::uint64_t runtimeId = it->runtimeId;
         if (runtimeId == 0 || !binderModule_->IsRuntimeActive(runtimeId)) {
             it = pendingArzDialogQueryWaits_.erase(it);
+            continue;
+        }
+
+        if (it->dialogGeneration != dialogGeneration) {
+            debuglog::WriteError(
+                "[tags][arz-dialog] query canceled runtime=%llu oldGeneration=%llu newGeneration=%llu",
+                static_cast<unsigned long long>(runtimeId),
+                static_cast<unsigned long long>(it->dialogGeneration),
+                static_cast<unsigned long long>(dialogGeneration));
+            pendingArzDialogQueryWaits_.erase(it);
+            binderModule_->StopRuntime(runtimeId);
+            it = pendingArzDialogQueryWaits_.begin();
             continue;
         }
 
@@ -610,15 +645,9 @@ void TagsModule::Impl::ProcessPendingArzDialogQueryWaits() {
             continue;
         }
 
-        readyArzDialogQueries_.push_back(ReadyArzDialogQuery{ runtimeId, it->kind });
+        readyArzDialogQueries_.push_back(ReadyArzDialogQuery{ runtimeId, it->kind, dialogGeneration });
         it = pendingArzDialogQueryWaits_.erase(it);
-        if (binderModule_->IsRuntimeActive(runtimeId)
-            && binderModule_->IsRuntimePaused(runtimeId)
-            && !HasPendingKeyHoldWait(runtimeId)
-            && !HasPendingDialogWait(runtimeId)
-            && !HasPendingArzDialogQueryWait(runtimeId)) {
-            binderModule_->ResumeRuntime(runtimeId);
-        }
+        binderModule_->ResumeRuntime(runtimeId);
     }
 }
 
@@ -661,12 +690,8 @@ void TagsModule::Impl::ProcessPendingDialogWaits() {
                     static_cast<unsigned long long>(it->expectedDialogGeneration),
                     static_cast<unsigned long long>(currentDialogGeneration));
                 ClearArzDialogTransitionBaseline(runtimeId);
-                if (binderModule_->IsRuntimePaused(runtimeId)
-                    && !HasPendingKeyHoldWait(runtimeId)
-                    && !HasPendingArzDialogQueryWait(runtimeId)) {
-                    binderModule_->ResumeRuntime(runtimeId);
-                }
                 it = pendingDialogWaits_.erase(it);
+                binderModule_->ResumeRuntime(runtimeId);
                 continue;
             }
 
@@ -678,8 +703,9 @@ void TagsModule::Impl::ProcessPendingDialogWaits() {
                     static_cast<unsigned long long>(it->expectedDialogGeneration));
                 ClearArzDialogTransitionBaseline(runtimeId);
                 NotifyDialogError(UiSettings::Instance().Text(UiText::ToastDialogWaitOpenTimedOut), 3000.0);
+                pendingDialogWaits_.erase(it);
                 binderModule_->StopRuntime(runtimeId);
-                it = pendingDialogWaits_.erase(it);
+                it = pendingDialogWaits_.begin();
                 continue;
             }
 
@@ -692,19 +718,16 @@ void TagsModule::Impl::ProcessPendingDialogWaits() {
 
         if (it->kind == PendingDialogWaitKind::Open) {
             if (dialogActive) {
-                if (binderModule_->IsRuntimePaused(runtimeId)
-                    && !HasPendingKeyHoldWait(runtimeId)
-                    && !HasPendingArzDialogQueryWait(runtimeId)) {
-                    binderModule_->ResumeRuntime(runtimeId);
-                }
                 it = pendingDialogWaits_.erase(it);
+                binderModule_->ResumeRuntime(runtimeId);
                 continue;
             }
 
             if (it->deadlineAtMs != 0 && now >= it->deadlineAtMs) {
                 NotifyDialogError(UiSettings::Instance().Text(UiText::ToastDialogWaitOpenTimedOut), 3000.0);
+                pendingDialogWaits_.erase(it);
                 binderModule_->StopRuntime(runtimeId);
-                it = pendingDialogWaits_.erase(it);
+                it = pendingDialogWaits_.begin();
                 continue;
             }
 
@@ -717,12 +740,8 @@ void TagsModule::Impl::ProcessPendingDialogWaits() {
 
         if (it->kind == PendingDialogWaitKind::SpecificId) {
             if (dialogActive && activeDialogId == it->expectedDialogId) {
-                if (binderModule_->IsRuntimePaused(runtimeId)
-                    && !HasPendingKeyHoldWait(runtimeId)
-                    && !HasPendingArzDialogQueryWait(runtimeId)) {
-                    binderModule_->ResumeRuntime(runtimeId);
-                }
                 it = pendingDialogWaits_.erase(it);
+                binderModule_->ResumeRuntime(runtimeId);
                 continue;
             }
 
@@ -732,8 +751,9 @@ void TagsModule::Impl::ProcessPendingDialogWaits() {
                         UiText::ToastDialogWaitIdTimedOut,
                         std::to_string(std::max(it->expectedDialogId, 0)).c_str()),
                     3000.0);
+                pendingDialogWaits_.erase(it);
                 binderModule_->StopRuntime(runtimeId);
-                it = pendingDialogWaits_.erase(it);
+                it = pendingDialogWaits_.begin();
                 continue;
             }
 
@@ -745,12 +765,8 @@ void TagsModule::Impl::ProcessPendingDialogWaits() {
         }
 
         if (!dialogActive) {
-            if (binderModule_->IsRuntimePaused(runtimeId)
-                && !HasPendingKeyHoldWait(runtimeId)
-                && !HasPendingArzDialogQueryWait(runtimeId)) {
-                binderModule_->ResumeRuntime(runtimeId);
-            }
             it = pendingDialogWaits_.erase(it);
+            binderModule_->ResumeRuntime(runtimeId);
             continue;
         }
 
@@ -927,11 +943,18 @@ std::string TagsModule::Impl::ResolveLocalNick(const EvaluationContext& context)
     return ResolvePlayerNickById(sampApi->Local_ID(), context);
 }
 
-std::string TagsModule::Impl::ResolveLastTargetNick(const EvaluationContext& context) const {
-    if (targetTracker_.lastId < 0) {
-        return {};
+int TagsModule::Impl::ResolveLastTargetId(const EvaluationContext& context) const {
+    const int id = targetTracker_.lastId;
+    SampApi* const sampApi = context.sampApi ? context.sampApi : sampApi_;
+    if (id < 0 || targetTracker_.lastNick.empty() || !sampApi || !sampApi->IsServerConnected()) {
+        return -1;
     }
-    return ResolvePlayerNickById(targetTracker_.lastId, context);
+
+    return ResolvePlayerNickById(id, context) == targetTracker_.lastNick ? id : -1;
+}
+
+std::string TagsModule::Impl::ResolveLastTargetNick(const EvaluationContext& context) const {
+    return ResolveLastTargetId(context) >= 0 ? targetTracker_.lastNick : std::string();
 }
 
 void TagsModule::Impl::ResetTargetTracker() {
@@ -946,12 +969,18 @@ void TagsModule::Impl::ResetTargetTracker() {
 }
 
 void TagsModule::Impl::SetManualTargetId(int playerId, const void* currentAimPed) {
-    if (playerId < 0 || playerId > 1003) {
+    if (playerId < 0 || playerId > kMaxSampPlayerId) {
         return;
     }
 
+    std::string nick = ResolvePlayerNickById(playerId, {});
+    if (nick.empty()) {
+        return;
+    }
     targetTracker_.currentId = playerId;
     targetTracker_.lastId = playerId;
+    targetTracker_.lastNick = std::move(nick);
+    targetTracker_.lastTrackedAimPed = 0;
     targetTracker_.manualSelectionAimPed = reinterpret_cast<std::uintptr_t>(currentAimPed);
     targetTracker_.manualSelectionActive = true;
     debuglog::WriteInfo(
@@ -1063,8 +1092,8 @@ TagsModule::Impl::ClosestPlayerCache& TagsModule::Impl::QueryClosestPlayers(cons
             result.nearestDistanceSq = distanceSq;
         }
 
-        CVehicle* const vehicle = candidatePed->m_pVehicle;
-        if (IsVehiclePointerValid(vehicle) && vehicle->m_pDriver == candidatePed) {
+        const CVehicle* const vehicle = FindOccupiedVehicle(candidatePed);
+        if (vehicle && vehicle->m_pDriver == candidatePed) {
             ++queryStats.driverCandidates;
             if (IsBetterClosestCandidate(distanceSq, id, bestDriverDistanceSq, result.nearestDriverId)) {
                 bestDriverDistanceSq = distanceSq;
@@ -1184,8 +1213,8 @@ void TagsModule::Impl::ResolveClosestPlayerDetails(
         if (!IsClosestCandidatePedValid(const_cast<CPed*>(ped))) {
             return;
         }
-        const CVehicle* const vehicle = ped->m_pVehicle;
-        if (!IsVehiclePointerValid(vehicle) || vehicle->m_pDriver != ped) {
+        const CVehicle* const vehicle = FindOccupiedVehicle(ped);
+        if (!vehicle || vehicle->m_pDriver != ped) {
             return;
         }
         details.vehicle = ResolveVehicleDisplayName(vehicle);
@@ -1340,7 +1369,7 @@ void TagsModule::Impl::UpdateTargetTracker() {
 
     CPlayerPed* playerPed = FindPlayerPed();
     const int localId = sampApi->Local_ID();
-    const bool sessionReady = playerPed != nullptr && localId >= 0;
+    const bool sessionReady = sampSessionActive_ && playerPed != nullptr && localId >= 0;
     if (!sessionReady) {
         if (targetTracker_.sessionActive) {
             ResetTargetTracker();
@@ -1353,7 +1382,7 @@ void TagsModule::Impl::UpdateTargetTracker() {
         targetTracker_.sessionActive = true;
     }
 
-    targetTracker_.currentId = -1;
+    const int previousTargetId = std::exchange(targetTracker_.currentId, -1);
 
     auto logTargetState = [&](CPed* ped, int resolvedId, bool valid, const char* reason) {
         const std::uintptr_t pedAddress = reinterpret_cast<std::uintptr_t>(ped);
@@ -1402,7 +1431,13 @@ void TagsModule::Impl::UpdateTargetTracker() {
     }
 
     targetTracker_.currentId = targetId;
-    targetTracker_.lastId = targetId;
+    const auto targetedAddress = reinterpret_cast<std::uintptr_t>(targetedPed);
+    if (previousTargetId != targetId || targetTracker_.lastTrackedAimPed != targetedAddress
+        || targetTracker_.lastNick.empty()) {
+        targetTracker_.lastId = targetId;
+        targetTracker_.lastNick = ResolvePlayerNickById(targetId, {});
+        targetTracker_.lastTrackedAimPed = targetedAddress;
+    }
     logTargetState(targetedPed, targetId, true, "ok");
 }
 
@@ -1464,6 +1499,9 @@ std::string TagsModule::Impl::FormatCurrentTime(std::string_view format) {
 }
 
 std::string TagsModule::Impl::FormatWholeStatValue(float value) {
+    if (!std::isfinite(value) || value >= static_cast<float>((std::numeric_limits<long long>::max)())) {
+        return {};
+    }
     const long long rounded = std::llround(std::max(0.0f, value));
     return std::to_string(rounded);
 }

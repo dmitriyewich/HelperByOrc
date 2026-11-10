@@ -66,6 +66,7 @@ public:
         CursorRange arizonaChat{};
         CursorRange sampDialog{};
         CursorRange arizonaDialog{};
+        CursorRange autoArizonaDialog{};
     };
 
     struct ExpandedText {
@@ -131,15 +132,18 @@ public:
     void PushContext(const EvaluationContext& context) const;
     void PopContext() const;
 
+    void ResetBindExecution(std::uint64_t runtimeId);
+    bool HasPendingBindWait(std::uint64_t runtimeId) const;
     std::optional<int> ConsumePendingBindDelayOverride(std::uint64_t runtimeId) const;
     bool ConsumeCurrentDispatchBlocked(std::uint64_t runtimeId) const;
     bool ConsumeCurrentDispatchSkipped(std::uint64_t runtimeId) const;
     bool ConsumeCurrentDispatchSkipIfEmpty(std::uint64_t runtimeId) const;
     void Tick(bool sampReady);
+    void ObserveWindowInput(unsigned int message, std::uintptr_t wparam, std::intptr_t lparam, bool foreground);
     void SetManualTargetId(int playerId, const void* currentAimPed);
     bool ExpandExternalTagsEnabled() const;
     void SetExpandExternalTagsEnabled(bool enabled);
-    bool ProcessExternalText(std::string& text, ExternalTextPath path) const;
+    bool ProcessHookText(std::string& text, ExternalTextPath path, bool external) const;
     bool IsMiscHomePage() const;
     void DrawMiscTab();
     std::string ExpandText(std::string_view text) const;
@@ -151,10 +155,6 @@ public:
         const CursorIntents* cursorIntents,
         bool alreadyDecoded) const;
     std::string ExpandHudText(std::string_view text) const;
-    std::string ExpandOutgoingText(
-        std::string_view text,
-        std::string_view activationSource,
-        std::string_view activationText) const;
     const std::vector<CatalogEntry>& CatalogEntries() const;
     static variables_picker::Category ToPickerCategory(CatalogCategory category);
     const std::vector<std::pair<std::string, std::string>>& CustomVariables() const;

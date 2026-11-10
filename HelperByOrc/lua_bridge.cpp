@@ -197,8 +197,13 @@ bool ReadRequiredString(lua_State* state, int index, std::size_t limit, std::str
     if (g_lua.type(state, index) != LUA_TSTRING) {
         return false;
     }
-    value = LuaString(state, index);
-    return value.size() <= limit;
+    std::size_t size = 0;
+    const char* text = g_lua.tolstring(state, index, &size);
+    if (!text || size > limit) {
+        return false;
+    }
+    value.assign(text, size);
+    return true;
 }
 
 std::uint64_t ReadGeneration(lua_State* state, int index) {
@@ -301,9 +306,7 @@ bool IsBridgeProtocolVerified(lua_State* state) {
         ? g_lua.tonumber(state, -1)
         : 0.0;
     g_lua.settop(state, top);
-    return std::isfinite(version)
-        && std::floor(version) == version
-        && static_cast<int>(version) == kBridgeProtocolVersion;
+    return version == static_cast<double>(kBridgeProtocolVersion);
 }
 
 std::shared_ptr<LuaSession> FindSession(
@@ -701,9 +704,7 @@ int BridgeGeneration(lua_State* state) {
 
 int BridgeHello(lua_State* state) {
     const double version = g_lua.type(state, 1) == LUA_TNUMBER ? g_lua.tonumber(state, 1) : 0.0;
-    if (!std::isfinite(version)
-        || std::floor(version) != version
-        || static_cast<int>(version) != kBridgeProtocolVersion) {
+    if (version != static_cast<double>(kBridgeProtocolVersion)) {
         return ReturnError(state, "HelperByOrc Lua bridge protocol mismatch");
     }
     g_lua.pushnumber(state, static_cast<double>(kBridgeProtocolVersion));
@@ -1465,9 +1466,7 @@ extern "C" __declspec(dllexport) int __cdecl luaopen_helperbyorc_bridge(lua_Stat
     }
 
     const double protocol = g_lua.type(state, 1) == LUA_TNUMBER ? g_lua.tonumber(state, 1) : 0.0;
-    if (!std::isfinite(protocol)
-        || std::floor(protocol) != protocol
-        || static_cast<int>(protocol) != kBridgeProtocolVersion) {
+    if (protocol != static_cast<double>(kBridgeProtocolVersion)) {
         if (!g_protocolMismatchLogged) {
             g_protocolMismatchLogged = true;
             debuglog::WriteError("[tags][code][lua] rejected MoonLoader host with incompatible bridge protocol");

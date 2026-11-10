@@ -1,5 +1,7 @@
 #pragma once
 
+#include "text_encoding.h"
+
 #include <string>
 #include <string_view>
 #include <vector>
@@ -73,6 +75,7 @@ std::string StableSelector(std::string_view stableId);
 std::string QuoteToken(std::string_view value);
 std::string JoinFolderPath(const std::vector<std::string>& path);
 
+using textencoding::FoldUtf8;
 bool EqualNoCaseUtf8(std::string_view left, std::string_view right);
 bool ContainsNoCaseUtf8(std::string_view value, std::string_view fragment);
 bool IsReservedFolderName(std::string_view name);

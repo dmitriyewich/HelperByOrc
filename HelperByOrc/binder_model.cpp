@@ -1,7 +1,16 @@
 #include "binder_module_impl.h"
 
+#include <unordered_set>
+
 std::string BinderModule::Impl::AllocateCategoryId() {
-    return "category-" + std::to_string(nextCategoryId++);
+    std::string id;
+    do {
+        if (nextCategoryId == 0) {
+            nextCategoryId = 1;
+        }
+        id = "category-" + std::to_string(nextCategoryId++);
+    } while (FindCategoryById(id));
+    return id;
 }
 
 BinderCategory BinderModule::Impl::MakeDefaultCategory() {
@@ -15,19 +24,6 @@ BinderCategory BinderModule::Impl::MakeDefaultCategory() {
 void BinderModule::Impl::EnsureCategories() {
     if (categories.empty()) {
         categories.push_back(MakeDefaultCategory());
-    }
-
-    for (BinderCategory& category : categories) {
-        if (category.id.empty()) {
-            category.id = AllocateCategoryId();
-        }
-        category.name = SanitizeFolderName(category.name);
-        if (category.name.empty()) {
-            category.name = UiSettings::Instance().Text(UiText::BinderDefaultRootFolder);
-        }
-        if (category.conditions.size() < static_cast<std::size_t>(ConditionId::Count)) {
-            category.conditions.resize(static_cast<std::size_t>(ConditionId::Count), false);
-        }
     }
 
     if (!FindCategoryById(activeCategoryId)) {
@@ -54,11 +50,10 @@ const BinderCategory* BinderModule::Impl::FindCategoryById(std::string_view id) 
 }
 
 BinderCategory& BinderModule::Impl::ActiveCategory() {
-    EnsureCategories();
     if (BinderCategory* category = FindCategoryById(activeCategoryId)) {
         return *category;
     }
-    activeCategoryId = categories.front().id;
+    EnsureCategories();
     return categories.front();
 }
 
@@ -98,6 +93,10 @@ void BinderModule::Impl::SelectCategory(std::string_view categoryId) {
         return;
     }
 
+    if (BinderCategory* previous = FindCategoryById(activeCategoryId)) {
+        previous->lastOpenFolderPath = CurrentFolderPath();
+    }
+
     CancelInlineFolderEdit();
     folderDeleteTarget = nullptr;
     folderDeletePopupPending = false;
@@ -107,6 +106,7 @@ void BinderModule::Impl::SelectCategory(std::string_view categoryId) {
     folderIconPopupPending = false;
     moveFolderTarget = -1;
     moveFolderPopupPending = false;
+    folderMoveUndo_.reset();
     activeCategoryId = std::string(categoryId);
     currentFolder = nullptr;
     if (BinderCategory* category = FindCategoryById(activeCategoryId)) {
@@ -293,10 +293,8 @@ void BinderModule::Impl::DeleteCategory(
         : (sourceIt == categories.begin() ? (sourceIt + 1)->id : (sourceIt - 1)->id);
     categories.erase(sourceIt);
     ++categoryTabOrderRevision;
-    EnsureCategories();
-    if (deletingActive || !FindCategoryById(activeCategoryId)) {
-        activeCategoryId = FindCategoryById(fallbackId) ? fallbackId : categories.front().id;
-        currentFolder = nullptr;
+    if (deletingActive) {
+        SelectCategory(fallbackId);
     }
     categoryTabSelectionTargetId = activeCategoryId;
     ClearExplorerSelection();
@@ -309,7 +307,14 @@ std::uint64_t BinderModule::Impl::AllocateHotkeyRuntimeId() {
 }
 
 std::string BinderModule::Impl::AllocateHotkeyOrderId() {
-    return "bind-" + std::to_string(nextHotkeyOrderId++);
+    std::string id;
+    do {
+        if (nextHotkeyOrderId == 0) {
+            nextHotkeyOrderId = 1;
+        }
+        id = "bind-" + std::to_string(nextHotkeyOrderId++);
+    } while (FindHotkeyIndexByOrderId(id) >= 0);
+    return id;
 }
 
 FolderNode* BinderModule::Impl::EnsureRootFolder() {
@@ -318,22 +323,32 @@ FolderNode* BinderModule::Impl::EnsureRootFolder() {
 }
 
 bool BinderModule::Impl::NormalizeLegacyRootFolderName() {
-    FolderNode* root = ActiveFolders().empty() ? nullptr : ActiveFolders().front().get();
+    BinderCategory& category = ActiveCategory();
+    FolderNode* root = category.folders.empty() ? nullptr : category.folders.front().get();
     if (!root) {
         return false;
     }
 
     const std::string desiredName = UiSettings::Instance().Text(UiText::BinderDefaultRootFolder);
-    if (root->name == desiredName) {
-        return false;
-    }
-    if (!root->name.empty() && !IsLegacyRootFolderName(root->name)) {
+    if (root->name == desiredName
+        || !IsLegacyRootFolderName(root->name)
+        || !FolderNameUnique(category.folders, desiredName, root)) {
         return false;
     }
 
+    const std::string oldName = root->name;
     const auto oldPath = BuildFolderPath(root);
     root->name = desiredName;
-    RemapHotkeysFolderPrefix(oldPath, BuildFolderPath(root));
+    const auto newPath = BuildFolderPath(root);
+    RemapHotkeysFolderPrefix(oldPath, newPath);
+    if (PathStartsWith(category.lastOpenFolderPath, oldPath)) {
+        category.lastOpenFolderPath = ReplacePathPrefix(category.lastOpenFolderPath, oldPath, newPath);
+    }
+    for (ExplorerItem& item : category.rootItems) {
+        if (item.kind == ExplorerItemKind::Folder && item.key == oldName) {
+            item.key = desiredName;
+        }
+    }
     return true;
 }
 
@@ -352,9 +367,14 @@ HotkeyEntry BinderModule::Impl::MakeDefaultHotkey() {
 }
 
 void BinderModule::Impl::RefreshNumbers() {
-    int number = 1;
-    for (HotkeyEntry& hotkey : hotkeys) {
-        hotkey.number = number++;
+    hotkeyIndexByOrderId.clear();
+    hotkeyIndexByOrderId.reserve(hotkeys.size());
+    for (std::size_t index = 0; index < hotkeys.size(); ++index) {
+        HotkeyEntry& hotkey = hotkeys[index];
+        hotkey.number = static_cast<int>(index) + 1;
+        if (!hotkey.orderId.empty()) {
+            hotkeyIndexByOrderId.try_emplace(hotkey.orderId, static_cast<int>(index));
+        }
     }
 }
 
@@ -617,16 +637,6 @@ void BinderModule::Impl::SetFolderOpenState(FolderNode* folder, const bool open)
     QueueFolderOpenStateSave();
 }
 
-void BinderModule::Impl::OpenFolderPath(const std::vector<std::string>& path, const bool pushHistory) {
-    if (path.empty()) {
-        OpenFolder(nullptr, pushHistory);
-        return;
-    }
-    if (FolderNode* folder = FindFolderByPath(ActiveFolders(), path)) {
-        OpenFolder(folder, pushHistory);
-    }
-}
-
 void BinderModule::Impl::NavigateUp() {
     if (!currentFolder) {
         return;
@@ -636,151 +646,80 @@ void BinderModule::Impl::NavigateUp() {
 
 void BinderModule::Impl::NavigateBack() {
     auto& navigationBackStack = ActiveNavigationBackStack();
-    if (navigationBackStack.empty()) {
-        return;
-    }
-    const std::vector<std::string> path = navigationBackStack.back();
-    navigationBackStack.pop_back();
-    OpenFolderPath(path, false);
-}
-
-void BinderModule::Impl::NormalizeExplorerOrderForDirectory(FolderNode* folder) {
-    NormalizeExplorerOrderForDirectory(ActiveCategory(), folder);
-}
-
-void BinderModule::Impl::NormalizeExplorerOrderForDirectory(BinderCategory& category, FolderNode* folder) {
-    const std::vector<std::string> path = FolderPathForDirectory(folder);
-    auto& items = folder ? folder->items : category.rootItems;
-    std::vector<ExplorerItem> normalized;
-    normalized.reserve(items.size());
-    std::set<std::string> seenFolders;
-    std::set<std::string> seenBinds;
-
-    const auto folderExists = [&](std::string_view name) {
-        return FindFolderByNameInDirectory(category, folder, name) != nullptr;
-    };
-    const auto bindBelongsHere = [&](std::string_view orderId) {
-        const int index = FindHotkeyIndexByOrderId(orderId);
-        return index >= 0
-            && hotkeys[static_cast<std::size_t>(index)].categoryId == category.id
-            && hotkeys[static_cast<std::size_t>(index)].folderPath == path;
-    };
-
-    for (const ExplorerItem& item : items) {
-        if (item.kind == ExplorerItemKind::Folder) {
-            if (folderExists(item.key) && seenFolders.insert(item.key).second) {
-                normalized.push_back(item);
-            }
-        } else if (bindBelongsHere(item.key) && seenBinds.insert(item.key).second) {
-            normalized.push_back(item);
-        }
-    }
-
-    const auto& children = folder ? folder->children : category.folders;
-    for (const auto& child : children) {
-        if (child && seenFolders.insert(child->name).second) {
-            normalized.push_back(ExplorerItem{ ExplorerItemKind::Folder, child->name });
-        }
-    }
-    for (const HotkeyEntry& hotkey : hotkeys) {
-        if (hotkey.categoryId == category.id
-            && hotkey.folderPath == path
-            && !hotkey.orderId.empty()
-            && seenBinds.insert(hotkey.orderId).second) {
-            normalized.push_back(ExplorerItem{ ExplorerItemKind::Bind, hotkey.orderId });
-        }
-    }
-
-    items = std::move(normalized);
-    for (auto& child : children) {
-        if (child) {
-            NormalizeExplorerOrderForDirectory(category, child.get());
+    while (!navigationBackStack.empty()) {
+        auto path = std::move(navigationBackStack.back());
+        navigationBackStack.pop_back();
+        FolderNode* folder = path.empty() ? nullptr : FindFolderByPath(ActiveFolders(), path);
+        if ((path.empty() || folder) && folder != currentFolder) {
+            OpenFolder(folder, false);
+            return;
         }
     }
 }
 
 void BinderModule::Impl::NormalizeExplorerOrders() {
     EnsureCategories();
-    EnsureHotkeyOrderIds();
-    for (BinderCategory& category : categories) {
-        NormalizeExplorerOrderForDirectory(category, nullptr);
+    using DirectoryBinds = std::map<std::vector<std::string>, std::vector<std::string_view>>;
+    std::unordered_map<std::string_view, DirectoryBinds> bindsByDirectory;
+    for (const HotkeyEntry& hotkey : hotkeys) {
+        bindsByDirectory[hotkey.categoryId][hotkey.folderPath].push_back(hotkey.orderId);
     }
-}
 
-void BinderModule::Impl::LogExplorerOrderValidation(std::string_view source) {
-    int errors = 0;
-    const auto logError = [&](const char* message, const BinderCategory& category, const std::vector<std::string>& path, const std::string& key) {
-        if (errors++ >= 8) {
-            return;
-        }
-        const std::string dirText = path.empty() ? std::string("<root>") : JoinPath(path);
-        debuglog::WriteError(
-            "[binder] explorer order invalid source=%.*s category=%s dir=%s key=%s reason=%s",
-            static_cast<int>(source.size()),
-            source.data(),
-            category.id.c_str(),
-            dirText.c_str(),
-            key.c_str(),
-            message);
-    };
-
-    const auto validateDirectory = [&](auto&& self, BinderCategory& category, FolderNode* folder) -> void {
-        const std::vector<std::string> path = FolderPathForDirectory(folder);
-        std::set<std::string> expectedFolders;
-        const auto& children = folder ? folder->children : category.folders;
+    const auto normalizeDirectory = [&](auto&& self, DirectoryBinds& dirs, std::vector<std::string>& path,
+                                        std::vector<ExplorerItem>& items, const auto& children) -> void {
+        std::unordered_set<std::string_view> missingFolders;
         for (const auto& child : children) {
             if (child) {
-                expectedFolders.insert(child->name);
+                missingFolders.insert(child->name);
             }
         }
 
-        std::set<std::string> expectedBinds;
-        for (const HotkeyEntry& hotkey : hotkeys) {
-            if (hotkey.categoryId == category.id && hotkey.folderPath == path && !hotkey.orderId.empty()) {
-                expectedBinds.insert(hotkey.orderId);
-            }
+        const auto directoryBinds = dirs.find(path);
+        std::unordered_set<std::string_view> missingBinds;
+        if (directoryBinds != dirs.end()) {
+            const auto& orderIds = directoryBinds->second;
+            missingBinds.insert(orderIds.begin(), orderIds.end());
         }
 
-        std::set<std::string> seenFolders;
-        std::set<std::string> seenBinds;
-        const std::vector<ExplorerItem>& items = folder ? folder->items : category.rootItems;
-        for (const ExplorerItem& item : items) {
-            if (item.kind == ExplorerItemKind::Folder) {
-                if (expectedFolders.find(item.key) == expectedFolders.end()) {
-                    logError("missing_folder", category, path, item.key);
-                } else if (!seenFolders.insert(item.key).second) {
-                    logError("duplicate_folder", category, path, item.key);
+        items.erase(std::remove_if(items.begin(), items.end(), [&](const ExplorerItem& item) {
+            auto& missing = item.kind == ExplorerItemKind::Folder ? missingFolders : missingBinds;
+            return missing.erase(item.key) == 0;
+        }), items.end());
+        for (const auto& child : children) {
+            if (child && missingFolders.erase(child->name)) {
+                items.push_back(ExplorerItem{ ExplorerItemKind::Folder, child->name });
+            }
+        }
+        if (directoryBinds != dirs.end()) {
+            for (const std::string_view orderId : directoryBinds->second) {
+                if (missingBinds.erase(orderId)) {
+                    items.push_back(ExplorerItem{ ExplorerItemKind::Bind, std::string(orderId) });
                 }
-                continue;
             }
-
-            if (expectedBinds.find(item.key) == expectedBinds.end()) {
-                logError("missing_bind", category, path, item.key);
-            } else if (!seenBinds.insert(item.key).second) {
-                logError("duplicate_bind", category, path, item.key);
-            }
-        }
-
-        for (const std::string& name : expectedFolders) {
-            if (seenFolders.find(name) == seenFolders.end()) {
-                logError("folder_not_in_order", category, path, name);
-            }
-        }
-        for (const std::string& orderId : expectedBinds) {
-            if (seenBinds.find(orderId) == seenBinds.end()) {
-                logError("bind_not_in_order", category, path, orderId);
-            }
+            dirs.erase(directoryBinds);
         }
 
         for (const auto& child : children) {
             if (child) {
-                self(self, category, child.get());
+                path.push_back(child->name);
+                self(self, dirs, path, child->items, child->children);
+                path.pop_back();
             }
         }
     };
 
+    std::vector<std::string> path;
     for (BinderCategory& category : categories) {
-        validateDirectory(validateDirectory, category, nullptr);
+        normalizeDirectory(normalizeDirectory, bindsByDirectory[category.id], path, category.rootItems, category.folders);
+    }
+    for (const auto& [categoryId, dirs] : bindsByDirectory) {
+        if (!dirs.empty()) {
+            debuglog::WriteError(
+                "[binder][config] invalid explorer folders category=%.*s count=%llu",
+                static_cast<int>(categoryId.size()),
+                categoryId.data(),
+                static_cast<unsigned long long>(dirs.size()));
+        }
     }
 }
 
@@ -859,8 +798,7 @@ bool BinderModule::Impl::MoveBindToExplorerDirectory(
     }
 
     HotkeyEntry& hotkey = hotkeys[static_cast<std::size_t>(hotkeyIndex)];
-    const std::string orderId = hotkey.orderId.empty() ? AllocateHotkeyOrderId() : hotkey.orderId;
-    hotkey.orderId = orderId;
+    const std::string& orderId = hotkey.orderId;
     auto& targetItems = ItemsForFolder(targetFolder);
     if (insertIndex) {
         const auto existingIt = std::find_if(targetItems.begin(), targetItems.end(), [&](const ExplorerItem& item) {
@@ -917,8 +855,7 @@ bool BinderModule::Impl::MoveBindToCategoryRoot(
     }
 
     HotkeyEntry& hotkey = hotkeys[static_cast<std::size_t>(hotkeyIndex)];
-    const std::string orderId = hotkey.orderId.empty() ? AllocateHotkeyOrderId() : hotkey.orderId;
-    hotkey.orderId = orderId;
+    const std::string& orderId = hotkey.orderId;
 
     RemoveBindFromExplorerOrders(orderId);
     hotkey.categoryId = targetCategory->id;
@@ -971,7 +908,7 @@ bool BinderModule::Impl::CanMoveFolderToExplorerDirectory(
     dest.list = targetFolder ? &targetFolder->children : &ActiveFolders();
     dest.listParent = targetFolder;
     dest.index = folderVectorIndexForOrder(insertIndex);
-    return IsValidFolderDropTarget(folderId, dest, noop);
+    return IsValidFolderDropTarget(from, dest, noop);
 }
 
 bool BinderModule::Impl::MoveFolderToExplorerDirectory(
@@ -1007,7 +944,7 @@ bool BinderModule::Impl::MoveFolderToExplorerDirectory(
     dest.index = folderVectorIndexForOrder(insertIndex);
 
     bool noop = false;
-    if (!IsValidFolderDropTarget(folderId, dest, &noop)) {
+    if (!IsValidFolderDropTarget(from, dest, &noop)) {
         debuglog::WriteError(
             "[binder] explorer folder move rejected id=%d source=%.*s",
             folderId,
@@ -1023,34 +960,42 @@ bool BinderModule::Impl::MoveFolderToExplorerDirectory(
 
     FolderNode* oldParent = moving->parent;
     const std::string folderName = moving->name;
-    auto& targetItems = ItemsForFolder(targetFolder);
-    if (oldParent == targetFolder) {
-        const auto oldOrderIt = std::find_if(targetItems.begin(), targetItems.end(), [&](const ExplorerItem& item) {
-            return item.kind == ExplorerItemKind::Folder && item.key == folderName;
-        });
-        if (oldOrderIt != targetItems.end()) {
-            const int oldOrderIndex = static_cast<int>(std::distance(targetItems.begin(), oldOrderIt));
-            if (oldOrderIndex < insertIndex) {
-                --insertIndex;
-            }
+    const auto& oldItems = ItemsForFolder(oldParent);
+    const auto oldItem = std::find_if(oldItems.begin(), oldItems.end(), [&](const ExplorerItem& item) {
+        return item.kind == ExplorerItemKind::Folder && item.key == folderName;
+    });
+    const int oldOrderIndex = static_cast<int>(std::distance(oldItems.begin(), oldItem));
+    if (oldParent == targetFolder && oldItem != oldItems.end()) {
+        if (oldOrderIndex < insertIndex) {
+            --insertIndex;
+        }
+        if (noop && oldOrderIndex == insertIndex) {
+            return true;
         }
     }
 
-    if (noop) {
-        RemoveFolderFromParentOrder(moving);
-        InsertExplorerItem(targetFolder, ExplorerItem{ ExplorerItemKind::Folder, folderName }, insertIndex);
-        SelectExplorerFolder(moving, true);
-        SaveConfig();
-        return true;
-    }
-
     RemoveFolderFromParentOrder(moving);
-    if (!RelocateFolderNode(folderId, dest, recordUndo)) {
-        AppendExplorerItemIfMissing(oldParent, ExplorerItem{ ExplorerItemKind::Folder, folderName });
-        return false;
+    if (!noop) {
+        const std::vector<std::string> oldPath = BuildFolderPath(moving);
+        int targetIndex = dest.index;
+        if (from.list == dest.list && from.index < targetIndex) {
+            --targetIndex;
+        }
+        std::unique_ptr<FolderNode> extracted = std::move((*from.list)[static_cast<std::size_t>(from.index)]);
+        from.list->erase(from.list->begin() + from.index);
+        targetIndex = std::clamp(targetIndex, 0, static_cast<int>(dest.list->size()));
+        moving->parent = targetFolder;
+        dest.list->insert(dest.list->begin() + targetIndex, std::move(extracted));
+        if (oldParent != targetFolder) {
+            RemapHotkeysFolderPrefix(oldPath, BuildFolderPath(moving));
+        }
+        ExpandFolderBranch(moving);
     }
 
     InsertExplorerItem(targetFolder, ExplorerItem{ ExplorerItemKind::Folder, folderName }, insertIndex);
+    if (recordUndo) {
+        folderMoveUndo_ = FolderMoveUndo{ folderId, oldParent ? oldParent->id : -1, oldOrderIndex };
+    }
     if (!StartsWith(source, "explorer_")) {
         currentFolder = targetFolder;
     }
@@ -1103,6 +1048,11 @@ bool BinderModule::Impl::MoveFolderToCategoryRoot(
         newName = baseName + " " + std::to_string(suffix);
     }
 
+    if (IsUnderOrEqual(moving, currentFolder)) {
+        currentFolder = moving->parent;
+        sourceCategory.lastOpenFolderPath = CurrentFolderPath();
+    }
+    CancelInlineFolderEdit();
     RemoveFolderFromParentOrder(moving);
     std::unique_ptr<FolderNode> extracted = std::move((*from.list)[static_cast<std::size_t>(from.index)]);
     from.list->erase(from.list->begin() + from.index);
@@ -1176,6 +1126,9 @@ bool BinderModule::Impl::MoveFolderToCategoryDirectory(
             return false;
         }
     }
+    if (!CanReparentFolder(*moving, targetFolder)) {
+        return false;
+    }
 
     CancelInlineFolderEdit();
     const std::vector<std::string> oldPath = BuildFolderPath(moving);
@@ -1206,9 +1159,11 @@ bool BinderModule::Impl::MoveFolderToCategoryDirectory(
         }
     }
 
-    folderMoveUndo_.reset();
-    activeCategoryId = targetCategory->id;
-    categoryTabSelectionTargetId = activeCategoryId;
+    if (IsUnderOrEqual(movedFolder, currentFolder)) {
+        currentFolder = from.listParent;
+        sourceCategory.lastOpenFolderPath = CurrentFolderPath();
+    }
+    SelectCategory(targetCategory->id);
     currentFolder = targetFolder;
     targetCategory->lastOpenFolderPath = targetFolderPath;
     SelectExplorerFolder(movedFolder, true);
@@ -1448,13 +1403,18 @@ int BinderModule::Impl::RemapHotkeysFolderPrefix(
     const std::vector<std::string>& oldPath,
     const std::vector<std::string>& newPath) {
     int changed = 0;
-    const std::string categoryId = ActiveCategory().id;
+    BinderCategory& category = ActiveCategory();
     for (HotkeyEntry& hotkey : hotkeys) {
-        if (hotkey.categoryId != categoryId || !PathStartsWith(hotkey.folderPath, oldPath)) {
+        if (hotkey.categoryId != category.id || !PathStartsWith(hotkey.folderPath, oldPath)) {
             continue;
         }
         hotkey.folderPath = ReplacePathPrefix(hotkey.folderPath, oldPath, newPath);
         ++changed;
+    }
+    for (auto& path : category.navigationBackStack) {
+        if (PathStartsWith(path, oldPath)) {
+            path = ReplacePathPrefix(path, oldPath, newPath);
+        }
     }
     return changed;
 }
@@ -1660,6 +1620,11 @@ bool BinderModule::Impl::CommitInlineFolderEdit() {
 
     if (folderInlineEdit.mode == FolderInlineEditMode::Create) {
         FolderNode* parent = folderInlineEdit.parent;
+        if (FolderDepth(parent) >= kMaxBinderFolderDepth) {
+            Notify(NotificationGroup::Validation, NotificationSeverity::Error,
+                UiSettings::Instance().Text(UiText::ValidationFolderDepth), 2200.0);
+            return false;
+        }
         auto& siblings = parent ? parent->children : ActiveFolders();
         if (!FolderNameUnique(siblings, name)) {
             Notify(
@@ -1725,19 +1690,18 @@ void BinderModule::Impl::DuplicateHotkeyAt(int index) {
 
     hotkeys.insert(hotkeys.begin() + static_cast<std::ptrdiff_t>(index + 1), std::move(duplicated));
     RefreshNumbers();
-    selectedBindIndex = index + 1;
-    BinderCategory* category = FindCategoryById(hotkeys[static_cast<std::size_t>(selectedBindIndex)].categoryId);
+    const int duplicateIndex = index + 1;
+    HotkeyEntry& duplicate = hotkeys[static_cast<std::size_t>(duplicateIndex)];
+    BinderCategory* category = FindCategoryById(duplicate.categoryId);
     if (!category) {
         category = &ActiveCategory();
-        hotkeys[static_cast<std::size_t>(selectedBindIndex)].categoryId = category->id;
+        duplicate.categoryId = category->id;
     }
-    FolderNode* folder = hotkeys[static_cast<std::size_t>(selectedBindIndex)].folderPath.empty()
-        ? nullptr
-        : FindFolderByPath(category->folders, hotkeys[static_cast<std::size_t>(selectedBindIndex)].folderPath);
+    FolderNode* folder = duplicate.folderPath.empty() ? nullptr : FindFolderByPath(category->folders, duplicate.folderPath);
     if (category->id != ActiveCategory().id) {
         SelectCategory(category->id);
     }
-    SelectExplorerBind(selectedBindIndex, true);
+    SelectExplorerBind(duplicateIndex, true);
     auto& items = ItemsForFolder(folder);
     int insertIndex = static_cast<int>(items.size());
     const std::string originalOrderId = hotkeys[static_cast<std::size_t>(index)].orderId;
@@ -1749,31 +1713,24 @@ void BinderModule::Impl::DuplicateHotkeyAt(int index) {
     }
     InsertExplorerItem(
         folder,
-        ExplorerItem{ ExplorerItemKind::Bind, hotkeys[static_cast<std::size_t>(selectedBindIndex)].orderId },
+        ExplorerItem{ ExplorerItemKind::Bind, duplicate.orderId },
         insertIndex);
     SaveConfig();
 }
 
-bool BinderModule::Impl::IsValidFolderDropTarget(int moveId, const FolderListPos& dest, bool* noop) {
+bool BinderModule::Impl::IsValidFolderDropTarget(const FolderListPos& from, const FolderListPos& dest, bool* noop) {
     if (noop) {
         *noop = false;
     }
 
-    FolderListPos from{};
-    if (!FindFolderListPos(ActiveFolders(), nullptr, moveId, from) || !dest.list) {
+    if (!dest.list) {
         return false;
     }
 
     FolderNode* node = (*from.list)[static_cast<std::size_t>(from.index)].get();
-    if (dest.list == &node->children) {
-        return false;
-    }
-    if (from.list != dest.list && !FolderNameUnique(*dest.list, node->name, nullptr)) {
-        return false;
-    }
-
-    FolderNode* const destListOwner = FindListOwner(ActiveFolders(), dest.list);
-    if (destListOwner && node != destListOwner && IsUnderOrEqual(node, destListOwner)) {
+    if (!node || IsUnderOrEqual(node, dest.listParent)
+        || (from.list != dest.list && (!FolderNameUnique(*dest.list, node->name, nullptr)
+            || !CanReparentFolder(*node, dest.listParent)))) {
         return false;
     }
 
@@ -1786,113 +1743,34 @@ bool BinderModule::Impl::IsValidFolderDropTarget(int moveId, const FolderListPos
     return true;
 }
 
-bool BinderModule::Impl::RelocateFolderNode(int moveId, FolderListPos dest, bool recordUndo) {
-    FolderListPos from;
-    auto& activeFolders = ActiveFolders();
-    if (!FindFolderListPos(activeFolders, nullptr, moveId, from)) {
-        return false;
-    }
-    if (!dest.list) {
-        return false;
-    }
-    FolderNode* node = (*from.list)[static_cast<std::size_t>(from.index)].get();
-    if (dest.list == &node->children) {
-        return false;
-    }
-    if (from.list != dest.list) {
-        if (!FolderNameUnique(*dest.list, node->name, nullptr)) {
-            return false;
-        }
-    }
-    {
-        FolderNode* const destListOwner = FindListOwner(activeFolders, dest.list);
-        if (destListOwner) {
-            if (node != destListOwner && IsUnderOrEqual(node, destListOwner)) {
-                return false;
-            }
-        }
-    }
-    if (from.list == dest.list && from.index == dest.index) {
-        return false;
-    }
-
-    const std::vector<std::string> oldPath = BuildFolderPath(node);
-    const int savedListParentId =
-        from.list == &activeFolders ? -1 : (from.listParent != nullptr ? from.listParent->id : -1);
-    const int savedListIndex = from.index;
-
-    int dix = dest.index;
-    if (from.list == dest.list && from.index < dix) {
-        dix -= 1;
-    }
-
-    std::unique_ptr<FolderNode> extracted = std::move((*from.list)[static_cast<std::size_t>(from.index)]);
-    from.list->erase(from.list->begin() + from.index);
-    {
-        const int destSz = static_cast<int>(dest.list->size());
-        if (dix < 0) {
-            dix = 0;
-        }
-        if (dix > destSz) {
-            dix = destSz;
-        }
-    }
-
-    FolderNode* newParent = FindListOwner(activeFolders, dest.list);
-    if (dest.list == &activeFolders) {
-        newParent = nullptr;
-    }
-    node->parent = newParent;
-    dest.list->insert(dest.list->begin() + dix, std::move(extracted));
-
-    const std::vector<std::string> newPath = BuildFolderPath(node);
-    if (oldPath != newPath) {
-        RemapHotkeysFolderPrefix(oldPath, newPath);
-    }
-    if (recordUndo) {
-        folderMoveUndo_ = FolderMoveUndo{node->id, savedListParentId, savedListIndex};
-    } else {
-        folderMoveUndo_.reset();
-    }
-    debuglog::WriteInfo(
-        "[binder] folder moved id=%d oldParent=%d oldIndex=%d newParent=%d newIndex=%d",
-        node->id,
-        savedListParentId,
-        savedListIndex,
-        newParent ? newParent->id : -1,
-        dix);
-    ExpandFolderBranch(node);
-    SaveConfig();
-    return true;
-}
-
 void BinderModule::Impl::ApplyFolderMoveUndo() {
     if (!folderMoveUndo_) {
         return;
     }
-    const int moveId = folderMoveUndo_->nodeId;
-    const int oldP = folderMoveUndo_->oldListParentId;
-    const int oldIdx = folderMoveUndo_->oldIndex;
+    const FolderMoveUndo undo = *folderMoveUndo_;
     folderMoveUndo_.reset();
-    FolderListPos d{};
-    if (oldP < 0) {
-        d.list = &ActiveFolders();
-        d.index = oldIdx;
-        d.listParent = nullptr;
-    } else {
-        FolderNode* p = FindFolderByIdR(ActiveFolders(), oldP);
-        if (!p) {
-            return;
-        }
-        d.list = &p->children;
-        d.index = oldIdx;
-        d.listParent = p;
-    }
-    if (!RelocateFolderNode(moveId, d, false)) {
+    FolderNode* folder = FindFolderByIdR(ActiveFolders(), undo.nodeId);
+    FolderNode* parent = undo.oldListParentId < 0
+        ? nullptr
+        : FindFolderByIdR(ActiveFolders(), undo.oldListParentId);
+    if (!folder || (undo.oldListParentId >= 0 && !parent)) {
         Notify(
             NotificationGroup::Validation,
             NotificationSeverity::Error,
             UiSettings::Instance().Text(UiText::ToastFolderMoveInvalid),
             2000.0);
+        return;
     }
+
+    int insertIndex = undo.oldOrderIndex;
+    if (folder->parent == parent) {
+        const auto& items = ItemsForFolder(parent);
+        const auto current = std::find_if(items.begin(), items.end(), [&](const ExplorerItem& item) {
+            return item.kind == ExplorerItemKind::Folder && item.key == folder->name;
+        });
+        if (current != items.end() && std::distance(items.begin(), current) < insertIndex) {
+            ++insertIndex;
+        }
+    }
+    MoveFolderToExplorerDirectory(undo.nodeId, parent, insertIndex, "explorer_undo", false);
 }

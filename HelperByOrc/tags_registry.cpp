@@ -1623,8 +1623,8 @@ void TagsModule::Impl::InitializeRegistry() {
         "[dialogsettext(...)]",
         "[dialogsettext(Пример)]",
         UiText::TagsBuiltinDialogSetTextDescription,
-        [](const Impl& module, std::string_view param, const EvaluationContext& context, int) {
-            return module.ResolveBuiltinDialogSetTextFunctionTag(param, context);
+        [](const Impl& module, std::string_view param, const EvaluationContext& context, int depth) {
+            return module.ResolveBuiltinDialogSetTextFunctionTag(param, context, depth);
         });
 
     tagRegistry_.RegisterFunction(
@@ -1700,8 +1700,8 @@ void TagsModule::Impl::InitializeRegistry() {
         "[ARZdialogsetinputtext(...)]",
         "[ARZdialogsetinputtext(Привет)]",
         UiText::TagsBuiltinArzDialogSetInputTextDescription,
-        [](const Impl& module, std::string_view param, const EvaluationContext& context, int) {
-            return module.ResolveBuiltinArzDialogSetInputTextFunctionTag(param, context);
+        [](const Impl& module, std::string_view param, const EvaluationContext& context, int depth) {
+            return module.ResolveBuiltinArzDialogSetInputTextFunctionTag(param, context, depth);
         });
 
     tagRegistry_.RegisterFunction(

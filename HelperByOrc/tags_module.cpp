@@ -54,6 +54,14 @@ void TagsModule::PopContext() const {
     impl_->PopContext();
 }
 
+void TagsModule::ResetBindExecution(std::uint64_t runtimeId) {
+    impl_->ResetBindExecution(runtimeId);
+}
+
+bool TagsModule::HasPendingBindWait(std::uint64_t runtimeId) const {
+    return impl_->HasPendingBindWait(runtimeId);
+}
+
 std::optional<int> TagsModule::ConsumePendingBindDelayOverride(std::uint64_t runtimeId) const {
     return impl_->ConsumePendingBindDelayOverride(runtimeId);
 }
@@ -74,6 +82,14 @@ void TagsModule::Tick(bool sampReady) {
     impl_->Tick(sampReady);
 }
 
+void TagsModule::ObserveWindowInput(
+    unsigned int message,
+    std::uintptr_t wparam,
+    std::intptr_t lparam,
+    bool foreground) {
+    impl_->ObserveWindowInput(message, wparam, lparam, foreground);
+}
+
 void TagsModule::SetManualTargetId(int playerId, const void* currentAimPed) {
     impl_->SetManualTargetId(playerId, currentAimPed);
 }
@@ -86,8 +102,8 @@ void TagsModule::SetExpandExternalTagsEnabled(bool enabled) {
     impl_->SetExpandExternalTagsEnabled(enabled);
 }
 
-bool TagsModule::ProcessExternalText(std::string& text, ExternalTextPath path) const {
-    return impl_->ProcessExternalText(text, path);
+bool TagsModule::ProcessHookText(std::string& text, ExternalTextPath path, bool external) const {
+    return impl_->ProcessHookText(text, path, external);
 }
 
 bool TagsModule::IsMiscHomePage() const {
@@ -125,13 +141,6 @@ TagsModule::DialogInputSetResult TagsModule::SetActiveDialogInputTextAuto(
 
 std::string TagsModule::ExpandHudText(std::string_view text) const {
     return impl_->ExpandHudText(text);
-}
-
-std::string TagsModule::ExpandOutgoingText(
-    std::string_view text,
-    std::string_view activationSource,
-    std::string_view activationText) const {
-    return impl_->ExpandOutgoingText(text, activationSource, activationText);
 }
 
 const std::vector<TagsModule::CatalogEntry>& TagsModule::CatalogEntries() const {

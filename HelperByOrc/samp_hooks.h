@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "samp_call_context.h"
@@ -62,9 +63,20 @@ public:
         std::size_t textLength,
         unsigned long textColor,
         NativeCallFailure& failure);
-    static bool IsOutgoingInputTransformActive();
-    static void PushOutgoingInputTransform();
-    static void PopOutgoingInputTransform();
+    static bool IsOutgoingInputTransformActive(std::string_view text, SampCallOrigin origin, bool inputHook = false);
+    class OutgoingInputTransformScope {
+    public:
+        explicit OutgoingInputTransformScope(std::string_view text, bool preparedInput = false);
+        ~OutgoingInputTransformScope();
+        OutgoingInputTransformScope(const OutgoingInputTransformScope&) = delete;
+        OutgoingInputTransformScope& operator=(const OutgoingInputTransformScope&) = delete;
+
+    private:
+        friend class SampHooks;
+        const OutgoingInputTransformScope* previous_;
+        std::string_view text_;
+        bool preparedInput_;
+    };
     const std::string& statusText() const;
     void AddChatMessageTransform(ChatMessageTransform handler);
     void AddChatMessageFilter(ChatMessageFilter handler);
@@ -84,6 +96,11 @@ private:
     using ChatAddChatMessageFn = void(__thiscall*)(void*, const char*, unsigned long, const char*);
     using CInputSendFn = void(__thiscall*)(std::uintptr_t, const char*);
     using CInputSendSayFn = void(__thiscall*)(std::uintptr_t, const char*);
+    static void CallOutgoingInputOriginal(
+        CInputSendFn original,
+        std::uintptr_t self,
+        const char* text,
+        const OutgoingInputTransformScope& scope);
     using HotkeyDispatcherFn = int(__cdecl*)(int);
     using InputHotkeyHandlerFn = int(__cdecl*)(int);
     using ApplyDamageFn = bool(__thiscall*)(std::uintptr_t, std::uintptr_t, int, float, float);
@@ -125,7 +142,7 @@ private:
     static void __fastcall PadUpdateMouseDetour(CPad* pad, void* edx);
 
     static inline SampHooks* self_ = nullptr;
-    static inline thread_local int outgoingInputTransformDepth_ = 0;
+    static inline thread_local const OutgoingInputTransformScope* outgoingInputTransform_ = nullptr;
     static inline thread_local int cchatForwardDepth_ = 0;
     static inline thread_local NativeCallFailure* chatAddEntryFailureSink_ = nullptr;
 

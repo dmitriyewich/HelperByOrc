@@ -133,6 +133,7 @@ bool DrawBoundTriggerInput(
 void SetTriggerText(State& editor, std::string value) {
     TextPatternHelperState& helper = editor.textPatternHelper;
     helper.workingTriggerText = std::move(value);
+    helper.useGeneratedPattern = false;
     helper.cursorByte = static_cast<int>(helper.workingTriggerText.size());
     helper.selectionStartByte = helper.cursorByte;
     helper.selectionEndByte = helper.cursorByte;
@@ -163,6 +164,7 @@ void InsertTriggerText(State& editor, std::string_view value) {
         static_cast<std::size_t>(selectionStart),
         static_cast<std::size_t>(selectionEnd - selectionStart),
         value);
+    helper.useGeneratedPattern = false;
     helper.cursorByte = selectionStart + static_cast<int>(value.size());
     helper.selectionStartByte = helper.cursorByte;
     helper.selectionEndByte = helper.cursorByte;
@@ -264,14 +266,13 @@ void Regenerate(State& editor) {
         helper.recommended.clear();
         helper.contains.clear();
         helper.tokens.clear();
-        helper.workingTriggerText.clear();
+        if (helper.useGeneratedPattern) {
+            helper.workingTriggerText.clear();
+        }
         return;
     }
 
     text_pattern_constructor_ui::SetAutomaticParts(helper.constructor, helper.tokens);
-    helper.workingTriggerText = helper.constructor.pattern.empty()
-        ? helper.exact
-        : helper.constructor.pattern;
 
     const auto matchesSource = [&](const std::string& pattern) {
         if (pattern.empty()) {
@@ -293,6 +294,12 @@ void Regenerate(State& editor) {
         helper.containsValid = matchesSource(helper.contains);
         helper.builderWarning = ui.Text(UiText::UnwantedHelperExactFallback);
     }
+    if (!helper.useGeneratedPattern) {
+        return;
+    }
+    helper.workingTriggerText = helper.constructor.pattern.empty()
+        ? helper.exact
+        : helper.constructor.pattern;
     if (!helper.workingTriggerText.empty() && !matchesSource(helper.workingTriggerText)) {
         helper.workingTriggerText = helper.exact;
         helper.builderWarning = ui.Text(UiText::UnwantedHelperExactFallback);
@@ -328,12 +335,11 @@ void RefreshValidation(State& editor) {
     helper.validationNormalizedSample = preparedSample.normalized;
     helper.validationTimestampRemoved = preparedSample.timestampRemoved;
     helper.validationColorsRemoved = preparedSample.colorsRemoved;
-    const std::string normalizedPattern = binder_internal::NormalizeTriggerText(helper.workingTriggerText);
-    if (normalizedPattern.empty()) {
+    const std::string pattern = binder_internal::Trim(helper.workingTriggerText);
+    if (pattern.empty()) {
         return;
     }
 
-    const std::string& pattern = helper.workingTriggerText;
     const bool legacyAnchored = pattern.size() >= 2 && pattern.front() == '^' && pattern.back() == '$';
     const bool absoluteAnchored = pattern.size() >= 4
         && pattern.rfind("\\A", 0) == 0
@@ -483,6 +489,7 @@ std::string_view PartSource(
 void SyncWorkingTriggerFromParts(State& editor) {
     TextPatternHelperState& helper = editor.textPatternHelper;
     helper.workingTriggerText = helper.constructor.pattern;
+    helper.useGeneratedPattern = true;
     helper.validationReady = false;
     helper.alternateValidationReady = false;
 }
@@ -723,7 +730,7 @@ void DrawManualSelection(State& editor) {
     }
 
     ImGui::Checkbox(ui.Text(UiText::EditorPatternSaveValue), &helper.saveSelectionValue);
-    const bool captureNameValid = IsValidCaptureName(helper.captureGroupName);
+    bool captureNameValid = true;
     if (helper.saveSelectionValue) {
         ImGui::TextDisabled("%s", ui.Text(UiText::EditorPatternVariableName));
         ImGui::SetNextItemWidth(binder_internal::ScaleUi(260.0f));
@@ -733,6 +740,7 @@ void DrawManualSelection(State& editor) {
             helper.captureGroupName,
             ImGuiInputTextFlags_AutoSelectAll,
             64);
+        captureNameValid = IsValidCaptureName(helper.captureGroupName);
         if (!captureNameValid) {
             ImGui::TextColored(
                 ImVec4(1.0f, 0.72f, 0.30f, 1.0f),
@@ -766,7 +774,7 @@ void DrawManualSelection(State& editor) {
     const bool canAdd = hasSelection
         && !selectedPattern.empty()
         && customPatternValid
-        && (!helper.saveSelectionValue || captureNameValid);
+        && captureNameValid;
     ImGui::BeginDisabled(!canAdd);
     if (ImGui::Button(
             ui.Text(UiText::EditorPatternAddPart),
@@ -865,6 +873,7 @@ void DrawHumanPreview(State& editor) {
         if (!helper.validationMatched && !helper.constructor.pattern.empty()) {
             if (ImGui::Button(ui.Text(UiText::EditorPatternRestoreRecommended))) {
                 SetTriggerText(editor, helper.constructor.pattern);
+                helper.useGeneratedPattern = true;
                 RefreshValidation(editor);
             }
         }
@@ -1229,6 +1238,7 @@ void DrawAdvancedSettings(State& editor) {
             "##binder_pattern_advanced_value",
             ui.Text(UiText::EditorTriggerExample),
             true)) {
+        helper.useGeneratedPattern = false;
         helper.alternateValidationReady = false;
     }
     RefreshValidation(editor);
@@ -1298,6 +1308,7 @@ void BeginPatternHelper(State& editor) {
     fresh.transactionActive = true;
     fresh.originalTriggerText = editor.draft.textTrigger.text;
     fresh.originalTriggerPattern = editor.draft.textTrigger.pattern;
+    fresh.useGeneratedPattern = !fresh.originalTriggerPattern;
     fresh.workingTriggerText = fresh.originalTriggerText;
     if (!fresh.originalTriggerPattern && !fresh.originalTriggerText.empty()) {
         fresh.sample = fresh.originalTriggerText;
@@ -1321,8 +1332,7 @@ bool CanApplyWorkingTrigger(State& editor) {
         && helper.validationProgram
         && helper.validationError.empty()
         && helper.validationMatched
-        && !helper.validationMatchesEmpty
-        && (!helper.saveSelectionValue || IsValidCaptureName(helper.captureGroupName));
+        && !helper.validationMatchesEmpty;
 }
 
 void ApplyWorkingTrigger(State& editor) {
@@ -1443,8 +1453,9 @@ void DrawTextPatternHelperPopup(State& editor) {
     if (!ImGui::BeginPopupModal(title.c_str(), &open, ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
-    const bool escapePressed = ImGui::IsKeyPressed(ImGuiKey_Escape);
-    const bool ctrlEnterPressed = ImGui::IsKeyPressed(ImGuiKey_Enter)
+    const bool hasFocus = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    const bool escapePressed = hasFocus && ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+    const bool ctrlEnterPressed = hasFocus && ImGui::IsKeyPressed(ImGuiKey_Enter, false)
         && (ImGui::GetIO().KeyMods & ImGuiMod_Ctrl) != 0;
     const float footerHeight = ImGui::GetFrameHeightWithSpacing()
         + ImGui::GetStyle().ItemSpacing.y;
@@ -1486,11 +1497,11 @@ void DrawTextPatternHelperPopup(State& editor) {
         ImGui::EndTable();
     }
 
-    if (applyRequested) {
-        ApplyWorkingTrigger(editor);
-        ImGui::CloseCurrentPopup();
-    } else if (cancelRequested) {
+    if (cancelRequested) {
         CancelPatternHelper(editor);
+        ImGui::CloseCurrentPopup();
+    } else if (applyRequested) {
+        ApplyWorkingTrigger(editor);
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();

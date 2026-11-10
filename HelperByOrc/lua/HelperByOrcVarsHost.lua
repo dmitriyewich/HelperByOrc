@@ -303,9 +303,10 @@ local function initialize_provider()
     })
 
     local function with_thisbind(thisbind_value, callback, ...)
+        local previous_thisbind_value = current_thisbind_value
         current_thisbind_value = thisbind_value
         local ok, value = pcall(callback, ...)
-        current_thisbind_value = nil
+        current_thisbind_value = previous_thisbind_value
         if not ok then
             error(value, 0)
         end
@@ -462,8 +463,12 @@ local function start_provider(item)
     if not load_ok
         or (type(script_object) ~= "table" and type(script_object) ~= "userdata")
     then
+        -- A provider can claim the state, report its own fault and fail script.load.
+        local status = call_bridge("provider_load_status", token, backend_epoch)
         call_bridge("cancel_provider_load", token, backend_epoch)
-        provider_loading_disabled = true
+        if status ~= "claimed" then
+            provider_loading_disabled = true
+        end
         return nil, load_ok
             and ("script.load returned an invalid object for " .. item.id)
             or ("script.load raised an error for " .. item.id .. ": " .. tostring(script_object))
@@ -548,6 +553,7 @@ local function start_next_provider(plan)
     if provider_loading_disabled then
         return true
     end
+    local candidate = nil
     for _, entry in ipairs(plan) do
         local item = loaded[entry.id]
         if item
@@ -556,15 +562,16 @@ local function start_next_provider(plan)
             and not item.script
         then
             item.retry_elapsed_ms = item.retry_elapsed_ms + POLL_MS
-            if item.retry_elapsed_ms >= RETRY_MS then
-                local started, start_error = start_provider(item)
-                if not started then
-                    item.retry_elapsed_ms = 0
-                    return nil, start_error
-                end
+            if item.retry_elapsed_ms >= RETRY_MS
+                and (not candidate or item.retry_elapsed_ms > candidate.retry_elapsed_ms)
+            then
+                candidate = item
             end
-            return true
         end
+    end
+    if candidate then
+        candidate.retry_elapsed_ms = 0
+        return start_provider(candidate)
     end
     return true
 end

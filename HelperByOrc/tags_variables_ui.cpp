@@ -904,10 +904,11 @@ void TagsModule::Impl::DrawDialogItemPickerPopup(const std::function<void(std::s
     std::string caption;
     if (arizonaSource) {
         if (arizonaCefDialogs_) {
-            const std::string domItemsJson = dialogItemPickerArizonaQueryStarted_
-                ? arizonaCefDialogs_->CachedListItemsJson()
-                : arizonaCefDialogs_->QueryListItems(kArzDialogQueryDefaultTimeoutMs);
-            dialogItemPickerArizonaQueryStarted_ = true;
+            if (!dialogItemPickerArizonaQueryStarted_) {
+                arizonaCefDialogs_->RequestListItems(kArzDialogQueryDefaultTimeoutMs);
+                dialogItemPickerArizonaQueryStarted_ = true;
+            }
+            const std::string domItemsJson = arizonaCefDialogs_->CachedListItemsJson();
             items = ParseDialogListItemsJson(domItemsJson);
             const std::string rpcText = arizonaCefDialogs_->LastDialogText();
             if ((!items.has_value() || items->items.empty()) && arizonaCefDialogs_->LastDialogId() >= 0 && !rpcText.empty()) {
@@ -1154,8 +1155,9 @@ std::string TagsModule::Impl::ValidateCustomVariableName(std::string_view origin
     }
 
     const std::string loweredName = ToLower(cleanName);
-    const std::string loweredOriginal = ToLower(Trim(originalName));
-    if (tagRegistry_.Find(TagKind::Simple, loweredName) || tagRegistry_.Find(TagKind::Function, loweredName)) {
+    const std::string loweredOriginal = ToLower(originalName);
+    if (textencoding::IsSampColorName(loweredName)
+        || tagRegistry_.Find(TagKind::Simple, loweredName) || tagRegistry_.Find(TagKind::Function, loweredName)) {
         return ui.Text(UiText::VariablesCustomErrorBuiltinConflict);
     }
     const std::vector<codevars::CatalogVariable> codeVariables = codevars::Runtime::Instance().Catalog();
@@ -1165,8 +1167,13 @@ std::string TagsModule::Impl::ValidateCustomVariableName(std::string_view origin
         return ui.Text(UiText::VariablesCustomErrorCodeConflict);
     }
 
-    const auto customIt = customVariableIndex_.find(loweredName);
-    if (customIt != customVariableIndex_.end() && loweredName != loweredOriginal) {
+    if (loweredName != loweredOriginal && customVariableIndex_.contains(loweredName)) {
+        return ui.Text(UiText::VariablesCustomErrorDuplicate);
+    }
+    if (loweredName == loweredOriginal && cleanName != originalName
+        && std::any_of(customVariables_.begin(), customVariables_.end(), [&](const auto& item) {
+            return item.first != originalName && ToLower(item.first) == loweredName;
+        })) {
         return ui.Text(UiText::VariablesCustomErrorDuplicate);
     }
 
@@ -1175,28 +1182,16 @@ std::string TagsModule::Impl::ValidateCustomVariableName(std::string_view origin
 
 bool TagsModule::Impl::UpsertCustomVariable(std::string originalName, std::string name, std::string value) {
     name = Trim(name);
-    originalName = Trim(originalName);
     const std::string error = ValidateCustomVariableName(originalName, name);
     if (!error.empty()) {
         variablesPickerState_.customError = error;
         return false;
     }
 
-    const std::string loweredOriginal = ToLower(originalName);
-    if (!loweredOriginal.empty()) {
-        customVariables_.erase(
-            std::remove_if(
-                customVariables_.begin(),
-                customVariables_.end(),
-                [&](const auto& item) { return ToLower(item.first) == loweredOriginal; }),
-            customVariables_.end());
-    }
-
-    const std::string loweredName = ToLower(name);
     auto existing = std::find_if(customVariables_.begin(), customVariables_.end(), [&](const auto& item) {
-        return ToLower(item.first) == loweredName;
+        return item.first == originalName;
     });
-    if (existing != customVariables_.end()) {
+    if (!originalName.empty() && existing != customVariables_.end()) {
         existing->first = std::move(name);
         existing->second = std::move(value);
     } else {
@@ -1213,17 +1208,13 @@ bool TagsModule::Impl::UpsertCustomVariable(std::string originalName, std::strin
 }
 
 bool TagsModule::Impl::DeleteCustomVariable(std::string_view name) {
-    const std::string loweredName = ToLower(Trim(name));
-    const auto oldSize = customVariables_.size();
-    customVariables_.erase(
-        std::remove_if(
-            customVariables_.begin(),
-            customVariables_.end(),
-            [&](const auto& item) { return ToLower(item.first) == loweredName; }),
-        customVariables_.end());
-    if (customVariables_.size() == oldSize) {
+    const auto existing = std::find_if(customVariables_.begin(), customVariables_.end(), [&](const auto& item) {
+        return item.first == name;
+    });
+    if (existing == customVariables_.end()) {
         return false;
     }
+    customVariables_.erase(existing);
 
     RebuildCustomVariableIndex();
     RefreshCodeVariableReservedNames();

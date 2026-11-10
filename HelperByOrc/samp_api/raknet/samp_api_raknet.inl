@@ -75,7 +75,7 @@ bool SampApi::sendDialogResponse(
         listItem,
         static_cast<unsigned long long>(inputText.size()),
         alreadyDecoded ? 1 : 0);
-    std::string gameText = PrepareOutgoingText(inputText, alreadyDecoded, false);
+    std::string gameText = PrepareOutgoingText(inputText, alreadyDecoded);
     if (gameText.size() > 255) {
         SetError("Dialog input text is too long");
         return false;

@@ -1,6 +1,10 @@
 #include "binder_module_impl.h"
 
 std::string BinderModule::Impl::ApplyInputValues(std::string text, const std::map<std::string, std::string>& values) const {
+    if (text.find("{{") == std::string::npos) {
+        return text;
+    }
+
     static const std::regex kPlaceholder("\\{\\{([A-Za-z0-9_]+)\\}\\}");
     std::string result;
     std::sregex_iterator it(text.begin(), text.end(), kPlaceholder);
@@ -90,13 +94,13 @@ std::vector<int> BinderModule::Impl::FilterButtons(const InputDialogState& dialo
         }
     }
 
-    std::set<std::string> selectedTokens;
+    std::set<std::wstring> selectedTokens;
     if (parentIndex >= 0) {
         const InputDialogField& parent = dialog.fields[static_cast<std::size_t>(parentIndex)];
-        const auto addToken = [&](std::string token) {
-            token = ToLower(Trim(token));
-            if (!token.empty()) {
-                selectedTokens.insert(std::move(token));
+        const auto addToken = [&](std::string_view token) {
+            std::wstring foldedToken = binder_tags::FoldUtf8(Trim(token));
+            if (!foldedToken.empty()) {
+                selectedTokens.insert(std::move(foldedToken));
             }
         };
 
@@ -120,7 +124,7 @@ std::vector<int> BinderModule::Impl::FilterButtons(const InputDialogState& dialo
         if (parentIndex >= 0 && !Trim(button.when).empty()) {
             bool matches = false;
             for (const std::string& token : Split(button.when, '|')) {
-                if (selectedTokens.contains(ToLower(Trim(token)))) {
+                if (selectedTokens.contains(binder_tags::FoldUtf8(Trim(token)))) {
                     matches = true;
                     break;
                 }
@@ -141,13 +145,14 @@ void BinderModule::Impl::DrawInputDialog() {
     if (!inputDialog) {
         return;
     }
-    if (inputDialog->hotkeyIndex < 0 || inputDialog->hotkeyIndex >= static_cast<int>(hotkeys.size())) {
+    const int index = FindHotkeyIndexByRuntimeId(inputDialog->hotkeyRuntimeId);
+    if (index < 0) {
         inputDialog.reset();
         return;
     }
 
     UiSettings& ui = UiSettings::Instance();
-    HotkeyEntry& hotkey = hotkeys[inputDialog->hotkeyIndex];
+    HotkeyEntry& hotkey = hotkeys[static_cast<std::size_t>(index)];
     const bool compactDialog = inputDialog->fields.size() == 1;
     const ImVec2 displaySize = ImGui::GetIO().DisplaySize;
     const ImVec2 minimumSize = compactDialog ? ScaleUi(400.0f, 240.0f) : ScaleUi(460.0f, 280.0f);
@@ -222,13 +227,13 @@ void BinderModule::Impl::DrawInputDialog() {
         const std::string text = Trim(button.text);
         return text.empty() ? std::to_string(buttonIndex + 1) : text;
     };
-    const auto dialogButtonMatchesQuery = [&](const InputButton& button, int buttonIndex, std::string_view normalizedQuery) {
+    const auto dialogButtonMatchesQuery = [&](const InputButton& button, int buttonIndex, std::wstring_view normalizedQuery) {
         if (normalizedQuery.empty()) {
             return true;
         }
-        return ToLower(dialogButtonLabel(button, buttonIndex)).find(normalizedQuery) != std::string::npos
-            || ToLower(button.text).find(normalizedQuery) != std::string::npos
-            || ToLower(button.hint).find(normalizedQuery) != std::string::npos;
+        return binder_tags::FoldUtf8(dialogButtonLabel(button, buttonIndex)).find(normalizedQuery) != std::wstring::npos
+            || binder_tags::FoldUtf8(button.text).find(normalizedQuery) != std::wstring::npos
+            || binder_tags::FoldUtf8(button.hint).find(normalizedQuery) != std::wstring::npos;
     };
     const auto applyButtonSelection = [&](InputDialogField& field, int buttonIndex) {
         const InputButton& button = field.input.buttons[static_cast<std::size_t>(buttonIndex)];
@@ -463,7 +468,7 @@ void BinderModule::Impl::DrawInputDialog() {
 
         std::vector<int> shownButtons;
         shownButtons.reserve(availableButtons[i].size());
-        const std::string normalizedQuery = ToLower(Trim(field.searchValue));
+        const std::wstring normalizedQuery = binder_tags::FoldUtf8(Trim(field.searchValue));
         for (const int buttonIndex : availableButtons[i]) {
             if (dialogButtonMatchesQuery(field.input.buttons[static_cast<std::size_t>(buttonIndex)], buttonIndex, normalizedQuery)) {
                 shownButtons.push_back(buttonIndex);
