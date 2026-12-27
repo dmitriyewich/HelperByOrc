@@ -975,6 +975,7 @@ std::uintptr_t RecoverFunctionStart(
 }
 
 bool FindChatAsiWriterForBuffer(
+    HMODULE module,
     const std::vector<ModuleSectionRange>& sections,
     std::uintptr_t imageBase,
     std::uintptr_t imageEnd,
@@ -983,6 +984,30 @@ bool FindChatAsiWriterForBuffer(
     std::uintptr_t& dirtyFlag) {
     writer = 0;
     dirtyFlag = 0;
+
+    // SigMaker, Arizona _chat.asi 1.9.0.4. Both modes write the same dirty flag.
+    // An address or call displacement may itself contain a C2/C3 byte.
+    constexpr std::string_view kWriterSignature =
+        "55 8B EC 80 7D 10 00 B9 ?? ?? ?? ?? FF 75 0C FF 75 08 74 18 "
+        "E8 ?? ?? ?? ?? C7 05 ?? ?? ?? ?? FF FF FF FF C6 05 ?? ?? ?? ?? 01 5D C3 "
+        "E8 ?? ?? ?? ?? C7 05 ?? ?? ?? ?? FF FF FF FF C6 05 ?? ?? ?? ?? 01 5D C3";
+    const auto matches = module_signature_scanner::FindPatterns(
+        module, kWriterSignature, 2, module_signature_scanner::ScanRegion::Executable);
+    if (matches.size() == 1) {
+        const auto entry = matches.front();
+        std::uintptr_t buffer = 0;
+        std::uintptr_t firstDirty = 0;
+        std::uintptr_t secondDirty = 0;
+        if (SafeRead(entry + 8, buffer) && buffer == inputBuffer
+            && SafeRead(entry + 37, firstDirty) && SafeRead(entry + 61, secondDirty)
+            && firstDirty == secondDirty && IsAddressInWritableSection(sections, firstDirty)
+            && FindSectionForAddress(sections, ResolveRelativeTarget(entry + 20), true)
+            && FindSectionForAddress(sections, ResolveRelativeTarget(entry + 44), true)) {
+            writer = entry;
+            dirtyFlag = firstDirty;
+            return true;
+        }
+    }
 
     for (const auto& section : sections) {
         if (!section.executable()) {

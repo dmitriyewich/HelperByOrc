@@ -770,7 +770,7 @@ bool SampApi::EnsureChatAsiInputDiscovery() {
 
         std::uintptr_t inputWriter = 0;
         std::uintptr_t writerDirtyFlag = 0;
-        if (!FindChatAsiWriterForBuffer(sections, imageBase, imageEnd, inputBuffer, inputWriter, writerDirtyFlag)) {
+        if (!FindChatAsiWriterForBuffer(module, sections, imageBase, imageEnd, inputBuffer, inputWriter, writerDirtyFlag)) {
             continue;
         }
 
